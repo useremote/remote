@@ -1,0 +1,838 @@
+--- a/apps/dashboard/src/components/command-palette.tsx
++++ b/apps/dashboard/src/components/command-palette.tsx
+@@ -74,15 +74,14 @@
+         label: "Actions",
+         items: [
+           { id: "a-add", title: "Add device", hint: "Action", icon: <PlusIcon size={16} />, run: () => openDialog("add-device") },
+-          { id: "a-invite", title: "Invite user", hint: "Action", icon: <UserPlusIcon size={16} />, run: () => openDialog("invite") },
+-          { id: "a-guest", title: "Create guest link", hint: "Action", icon: <LinkIcon size={16} />, run: () => openDialog("share") },
++          ...(isOwner ? [{ id: "a-invite", title: "Invite user", hint: "Action", icon: <UserPlusIcon size={16} />, run: () => openDialog("invite") }] : []),
+         ],
+       },
+     ];
+     const q = search.trim().toLowerCase();
+     if (!q) return all;
+     return all.map((g) => ({ ...g, items: g.items.filter((i) => i.title.toLowerCase().includes(q) || i.hint.toLowerCase().includes(q)) })).filter((g) => g.items.length);
+-  }, [devices, search]);
++  }, [devices, search, isOwner]);
+ 
+   const close = () => {
+     setState({ paletteOpen: false });
+--- a/apps/dashboard/src/components/dialogs.tsx
++++ b/apps/dashboard/src/components/dialogs.tsx
+@@ -35,9 +35,6 @@
+         </DropdownMenu.Item>
+         <DropdownMenu.Item icon={<FolderIcon />} disabled={offline} onClick={() => actions.openTool(device.id, "files")}>
+           Transfer files
+-        </DropdownMenu.Item>
+-        <DropdownMenu.Item icon={<ShareNetworkIcon />} onClick={() => openDialog("share", { deviceId: device.id })}>
+-          Share access link
+         </DropdownMenu.Item>
+         <DropdownMenu.Separator />
+         {offline ? (
+@@ -222,106 +219,6 @@
+   );
+ }
+ 
+-// ---------- share access link ----------
+-
+-function ShareDialog() {
+-  const d = useDialog("share");
+-  const devices = useStore((s) => s.devices);
+-  const [deviceId, setDeviceId] = useState("");
+-  const [label, setLabel] = useState("");
+-  const [expires, setExpires] = useState("1 hour");
+-  const [uses, setUses] = useState("Once");
+-  const [viewOnly, setViewOnly] = useState(true);
+-  const [ask, setAsk] = useState(true);
+-  const [created, setCreated] = useState<string | null>(null);
+-  const [busy, setBusy] = useState(false);
+-  useEffect(() => {
+-    if (d.open) {
+-      setDeviceId(d.payload.deviceId || devices[0]?.id || "");
+-      setLabel("");
+-      setExpires("1 hour");
+-      setUses("Once");
+-      setViewOnly(true);
+-      setAsk(true);
+-      setCreated(null);
+-    }
+-  }, [d.open]);
+-  const device = devices.find((x) => x.id === deviceId);
+-  const name = device?.name ?? "the device";
+-
+-  return (
+-    <Dialog.Root open={d.open} onOpenChange={d.onOpenChange}>
+-      <Dialog size="lg" className="grid gap-6 p-8">
+-        {created ? (
+-          <>
+-            <DialogHeader title="Link created" description="Send it to the person who needs access. You can revoke it from Users at any time." />
+-            <div className="grid gap-2">
+-              <div className="flex items-center gap-2">
+-                <Input aria-label="Guest link" value={created} readOnly className="flex-1" onFocus={(e) => e.currentTarget.select()} />
+-                <CopyButton text={created} label="Copy link" />
+-              </div>
+-              <p className="text-sm text-kumo-subtle">
+-                {name}, {viewOnly ? "view only" : "full control"}
+-                {ask ? ", asks for approval" : ""}. Expires in {expires}, {uses === "Once" ? "works once" : uses === "No limit" ? "no use limit" : `works ${uses.toLowerCase()}`}.
+-              </p>
+-            </div>
+-            <Actions>
+-              <Button variant="primary" onClick={closeDialog}>
+-                Done
+-              </Button>
+-            </Actions>
+-          </>
+-        ) : (
+-          <>
+-            <DialogHeader title="Share access link" description={`Anyone with the link can connect to ${name} until it expires. They don't need an account.`} />
+-            <form
+-              id="share-form"
+-              className="grid gap-4"
+-              onSubmit={async (e) => {
+-                e.preventDefault();
+-                if (!device) return;
+-                setBusy(true);
+-                const link = await actions.createGuestLink({ deviceId: device.id, label: label.trim(), viewOnly, expires, uses, askApproval: ask });
+-                setBusy(false);
+-                if (link) setCreated(link.url);
+-              }}
+-            >
+-              {!d.payload.deviceId && (
+-                <Select label="Device" value={deviceId} onValueChange={(v) => setDeviceId(v as string)} items={Object.fromEntries(devices.map((x) => [x.id, x.name]))} />
+-              )}
+-              <Input label="Label" placeholder="For example, Support call" value={label} onChange={(e) => setLabel(e.currentTarget.value)} maxLength={60} />
+-              <div className="grid grid-cols-2 gap-3">
+-                <Select label="Expires after" value={expires} onValueChange={(v) => setExpires(v as string)} items={{ "15 minutes": "15 minutes", "1 hour": "1 hour", "24 hours": "24 hours", "7 days": "7 days" }} />
+-                <Select label="Can be used" value={uses} onValueChange={(v) => setUses(v as string)} items={{ Once: "Once", "5 times": "5 times", "10 times": "10 times", "No limit": "No limit" }} />
+-              </div>
+-              <SwitchRow label="View only" help="They can watch but not control." checked={viewOnly} onChange={setViewOnly} />
+-              <SwitchRow label="Ask the person at the device" help={`Someone at ${name} must allow it.`} checked={ask} onChange={setAsk} />
+-            </form>
+-            <Actions>
+-              <Button onClick={closeDialog}>Cancel</Button>
+-              <Button variant="primary" type="submit" form="share-form" loading={busy} disabled={!device}>
+-                Create link
+-              </Button>
+-            </Actions>
+-          </>
+-        )}
+-      </Dialog>
+-    </Dialog.Root>
+-  );
+-}
+-
+-export function SwitchRow({ label, help, checked, onChange }: { label: string; help?: string; checked: boolean; onChange: (v: boolean) => void }) {
+-  return (
+-    <div className="flex items-center justify-between gap-3">
+-      <div className="grid gap-0.5">
+-        <span className="text-base font-medium text-kumo-default">{label}</span>
+-        {help && <span className="text-sm text-kumo-subtle">{help}</span>}
+-      </div>
+-      <Switch aria-label={label} checked={checked} onCheckedChange={onChange} />
+-    </div>
+-  );
+-}
+-
+ // ---------- add device, invite, revoke, disconnect ----------
+ 
+ function AddDeviceDialog() {
+@@ -373,54 +270,130 @@
+   );
+ }
+ 
++const accessChoices: { value: Access; label: string; description: string }[] = [
++  { value: "full", label: "Full Access", description: "Everything an owner can do on the device." },
++  { value: "user", label: "User Access", description: "Use the device with the usual controls." },
++  { value: "view", label: "View Only", description: "Watch the screen without sending input." },
++];
++
++const MAX_HOURS = 8760;
++
+ function InviteDialog() {
+   const d = useDialog("invite");
++  const isOwner = useStore((s) => s.me?.role === "Admin");
++  const devices = useStore((s) => s.devices);
+   const [email, setEmail] = useState("");
+-  const [role, setRole] = useState("User");
+-  const [expiry, setExpiry] = useState("Never");
+-  const [busy, setBusy] = useState(false);
++  const [deviceId, setDeviceId] = useState("");
++  const [access, setAccess] = useState<Access | null>(null);
++  const [hours, setHours] = useState("");
++  const [busy, setBusy] = useState<"email" | "copy" | null>(null);
++  const [link, setLink] = useState<string | null>(null);
++  const formRef = useRef<HTMLFormElement>(null);
+   useEffect(() => {
+     if (d.open) {
+       setEmail("");
+-      setRole("User");
+-      setExpiry("Never");
++      setDeviceId(d.payload.deviceId || devices[0]?.id || "");
++      setAccess(null);
++      setHours("");
++      setLink(null);
+     }
+   }, [d.open]);
+-  return (
+-    <Dialog.Root open={d.open} onOpenChange={d.onOpenChange}>
++
++  const trimmed = hours.trim();
++  const hoursValue = trimmed === "" ? undefined : Number(trimmed);
++  const hoursBad = hoursValue !== undefined && (!Number.isInteger(hoursValue) || hoursValue < 1 || hoursValue > MAX_HOURS);
++  const ready = !!email.trim() && !!deviceId && !!access && !hoursBad;
++  const device = devices.find((x) => x.id === deviceId);
++
++  const submit = async (delivery: "email" | "copy") => {
++    if (!access || !formRef.current?.reportValidity() || !ready) return;
++    setBusy(delivery);
++    const result = await actions.inviteUser({ email: email.trim(), deviceId, access, hours: hoursValue, delivery });
++    setBusy(null);
++    if (!result) return;
++    if (delivery === "email") return closeDialog();
++    if (result.url) {
++      setLink(result.url);
++      void navigator.clipboard?.writeText(result.url).catch(() => undefined);
++    } else closeDialog();
++  };
++
++  return (
++    <Dialog.Root open={d.open && isOwner} onOpenChange={d.onOpenChange}>
+       <Dialog size="lg" className="grid gap-6 p-8">
+-        <DialogHeader title="Invite user" description="They get a link to create their account and choose how to sign in." />
+-        <form
+-          id="invite"
+-          className="grid gap-4"
+-          onSubmit={async (e) => {
+-            e.preventDefault();
+-            setBusy(true);
+-            const ok = await actions.inviteUser(email, role, expiry);
+-            setBusy(false);
+-            if (ok) closeDialog();
+-          }}
+-        >
+-          <Input label={req("Email")} type="email" placeholder="name@example.com" value={email} onChange={(e) => setEmail(e.currentTarget.value)} required />
+-          <div className="grid grid-cols-2 gap-3">
+-            <Select label="Role" value={role} onValueChange={(v) => setRole(v as string)} items={{ Admin: "Admin", User: "User", "Temporary user": "Temporary user", Guest: "Guest" }} />
+-            <Select label="Access expires" value={expiry} onValueChange={(v) => setExpiry(v as string)} items={{ Never: "Never", "In 24 hours": "In 24 hours", "In 7 days": "In 7 days", "In 30 days": "In 30 days" }} />
+-          </div>
+-          <p className="-mt-2 text-sm text-kumo-subtle">Temporary users and guests lose access at this time.</p>
+-        </form>
+-        <Actions>
+-          <Button onClick={closeDialog}>Cancel</Button>
+-          <Button variant="primary" type="submit" form="invite" loading={busy}>
+-            Send invite
+-          </Button>
+-        </Actions>
++        {link ? (
++          <>
++            <DialogHeader title="Invite link ready" description={`Send it to ${email.trim()}. You can revoke their access from Users at any time.`} />
++            <div className="flex items-center gap-2">
++              <Input aria-label="Invite link" value={link} readOnly className="flex-1" onFocus={(e) => e.currentTarget.select()} />
++              <CopyButton text={link} label="Copy link" />
++            </div>
++            <Actions>
++              <Button variant="primary" onClick={closeDialog}>
++                Done
++              </Button>
++            </Actions>
++          </>
++        ) : (
++          <>
++            <DialogHeader title="Invite user" description="They get a link to create their account and choose how to sign in." />
++            <form
++              ref={formRef}
++              id="invite"
++              className="grid gap-4"
++              onSubmit={(e) => {
++                e.preventDefault();
++                void submit("email");
++              }}
++            >
++              <Input label={req("Email")} type="email" placeholder="name@example.com" value={email} onChange={(e) => setEmail(e.currentTarget.value)} required />
++              <div className="grid grid-cols-2 gap-3">
++                <Select
++                  label={req("Device")}
++                  value={deviceId}
++                  disabled={devices.length === 0}
++                  onValueChange={(v) => setDeviceId(v as string)}
++                  items={Object.fromEntries(devices.map((x) => [x.id, x.name]))}
++                  description={devices.length === 0 ? "Add a device first." : undefined}
++                />
++                <Input label="Role" value="User" readOnly disabled />
++              </div>
++              <Radio.Group legend="Access" appearance="card" value={access ?? ""} onValueChange={(v) => setAccess(v as Access)} description={access ? undefined : "Choose what they can do on the device."}>
++                {accessChoices.map((c) => (
++                  <Radio.Item key={c.value} value={c.value} label={c.label} description={c.description} />
++                ))}
++              </Radio.Group>
++              <Input
++                label="Access ends after"
++                type="number"
++                inputMode="numeric"
++                min={1}
++                max={MAX_HOURS}
++                step={1}
++                placeholder="Hours"
++                value={hours}
++                onChange={(e) => setHours(e.currentTarget.value)}
++                error={hoursBad ? `Enter a whole number of hours from 1 to ${MAX_HOURS}.` : undefined}
++                description={hoursValue !== undefined && !hoursBad ? `They become a Temporary User on ${device?.name ?? "the device"} and lose access after ${hoursValue} ${hoursValue === 1 ? "hour" : "hours"}.` : "Optional. Leave empty for access that does not end."}
++              />
++            </form>
++            <Actions>
++              <Button onClick={closeDialog}>Cancel</Button>
++              <Button icon={<LinkIcon />} disabled={!ready} loading={busy === "copy"} onClick={() => void submit("copy")}>
++                Copy link
++              </Button>
++              <Button variant="primary" type="submit" form="invite" disabled={!ready} loading={busy === "email"}>
++                Send invite
++              </Button>
++            </Actions>
++          </>
++        )}
+       </Dialog>
+     </Dialog.Root>
+   );
+ }
+ 
+ function SimpleConfirms() {
+-  const revoke = useDialog("revoke-link");
+   const disconnect = useDialog("disconnect");
+   const power = useDialog("power");
+   const sessions = useStore((s) => s.sessions);
+--- a/apps/dashboard/src/lib/backend.ts
++++ b/apps/dashboard/src/lib/backend.ts
+@@ -5,21 +5,21 @@
+ // Until a backend is connected, every action rejects with NotConnectedError and the UI says so.
+ // Nothing pretends to succeed.
+ 
+-import type { BackupSettings, ConnectPhase, DeviceSettings, DeviceType, GuestLink, Me, ReleaseCheck, Role, ServerSettings, SignInMethods, SsoConfig } from "./types";
++import type { Access, BackupSettings, ConnectPhase, DeviceSettings, DeviceType, Me, ReleaseCheck, ServerSettings, SignInMethods, SsoConfig } from "./types";
+ 
+ /** A password sign-in may need the authenticator code next; single sign-on leaves the page. */
+ export type SignInResult = Me | "needs-code" | "redirecting";
+ 
+-export interface GuestLinkRequest {
++/** An invitation. Only the owner may send one. The invited account is always a User. */
++export interface InviteRequest {
++  email: string;
++  /** The device the invited person may use. */
+   deviceId: string;
+-  label: string;
+-  viewOnly: boolean;
+-  /** "1 hour", "24 hours", "7 days" */
+-  expires: string;
+-  /** "Once", "5 times", "No limit" */
+-  uses: string;
+-  /** Someone at the device must allow each connection. */
+-  askApproval: boolean;
++  access: Access;
++  /** A whole number from 1 to 8760. Set, the person is a Temporary User and loses access after that many hours. */
++  hours?: number;
++  /** "email" sends the invitation. "copy" returns the link for the owner to pass on. */
++  delivery: "email" | "copy";
+ }
+ 
+ export interface Backend {
+@@ -46,11 +46,10 @@
+   sendClipboard(deviceId: string): Promise<void>;
+ 
+   // access
+-  createGuestLink(req: GuestLinkRequest): Promise<GuestLink>;
+-  revokeLink(id: string): Promise<void>;
+-  inviteUser(email: string, role: string, expiry: string): Promise<void>;
++  /** Resolves with `url` when `delivery` is "copy". */
++  inviteUser(req: InviteRequest): Promise<{ url?: string }>;
++  /** Revokes the person's access. */
+   removeUser(id: string): Promise<void>;
+-  changeRole(id: string, role: Role): Promise<void>;
+   renamePasskey(id: string, name: string): Promise<void>;
+   deletePasskey(id: string): Promise<void>;
+   /** Called once at startup. Resolve with the signed-in user if a session already exists, or null. */
+--- a/apps/dashboard/src/lib/store.ts
++++ b/apps/dashboard/src/lib/store.ts
+@@ -2,11 +2,13 @@
+ // It starts empty. Real data comes in through `hydrate()`, and every change goes through `backend`.
+ import { useSyncExternalStore } from "react";
+ import { createKumoToastManager } from "@cloudflare/kumo/components/toast";
+-import { backend, NotConnectedError, type GuestLinkRequest } from "./backend";
++import { backend, NotConnectedError, type InviteRequest } from "./backend";
+ import {
+   defaultBackupSettings,
++  defaultDeviceSettings,
+   defaultServerSettings,
+   defaultSessionSettings,
++  normalizeSettings,
+   type AuditEvent,
+   type AuthSettings,
+   type SignInMethods,
+@@ -16,12 +18,10 @@
+   type Device,
+   type DeviceSettings,
+   type DeviceType,
+-  type GuestLink,
+   type HistoryEntry,
+   type Me,
+   type Passkey,
+   type ReleaseCheck,
+-  type Role,
+   type ServerSettings,
+   type Service,
+   type Session,
+@@ -36,12 +36,10 @@
+   | "power"
+   | "wake"
+   | "remove"
+-  | "share"
+   | "in-use"
+   | "edit-device"
+   | "add-device"
+   | "invite"
+-  | "revoke-link"
+   | "disconnect";
+ 
+ export interface State {
+@@ -57,7 +55,6 @@
+   devices: Device[];
+   sessions: Session[];
+   users: User[];
+-  guestLinks: GuestLink[];
+   events: AuditEvent[];
+   history: HistoryEntry[];
+   passkeys: Passkey[];
+@@ -104,7 +106,6 @@
+   devices: [],
+   sessions: [],
+   users: [],
+-  guestLinks: [],
+   events: [],
+   history: [],
+   passkeys: [],
+@@ -386,46 +388,28 @@
+   sendKeys: (deviceId: string, combo: string) => run(() => backend.sendKeys(deviceId, combo), `Couldn't send ${combo}`),
+   sendClipboard: (deviceId: string) => run(() => backend.sendClipboard(deviceId), "Couldn't send the clipboard"),
+ 
+-  async createGuestLink(req: GuestLinkRequest): Promise<GuestLink | null> {
+-    try {
+-      const link = await backend.createGuestLink(req);
+-      setState((s) => ({ guestLinks: [link, ...s.guestLinks] }));
+-      return link;
+-    } catch (e) {
+-      failed("Couldn't create the link", e);
++  /** Resolves to the invitation result, or null when it failed. Email shows a toast; a copied link is for the dialog to show. */
++  async inviteUser(req: InviteRequest): Promise<{ url?: string } | null> {
++    try {
++      const result = await backend.inviteUser(req);
++      if (req.delivery === "email") toasts.add({ title: `Invite sent to ${req.email}`, timeout: 3000 });
++      return result;
++    } catch (e) {
++      failed(req.delivery === "email" ? "Couldn't send the invite" : "Couldn't create the invite link", e);
+       return null;
+     }
+   },
+-
+-  async revokeLink(id: string) {
+-    if (await run(() => backend.revokeLink(id), "Couldn't revoke the link", "Link revoked")) setState((s) => ({ guestLinks: s.guestLinks.filter((g) => g.id !== id) }));
+-  },
+-
+-  inviteUser: (email: string, role: string, expiry: string) => run(() => backend.inviteUser(email, role, expiry), "Couldn't send the invite", `Invite sent to ${email}`),
+ 
+   removeUser(id: string) {
+     const before = state.users;
+     const u = state.users.find((x) => x.id === id);
+     if (!u) return;
+     undoable(
+-      `${u.name} removed`,
++      `${u.name}'s access revoked`,
+       () => setState((s) => ({ users: s.users.filter((x) => x.id !== id) })),
+       () => setState({ users: before }),
+       () => backend.removeUser(id),
+-      `Couldn't remove ${u.name}`,
+-    );
+-  },
+-
+-  changeRole(id: string, role: Role) {
+-    const before = state.users;
+-    const u = state.users.find((x) => x.id === id);
+-    if (!u) return;
+-    undoable(
+-      `${u.name} is now ${role === "Admin" ? "an admin" : role.toLowerCase()}`,
+-      () => setState((s) => ({ users: s.users.map((x) => (x.id === id ? { ...x, role } : x)) })),
+-      () => setState({ users: before }),
+-      () => backend.changeRole(id, role),
+-      `Couldn't change ${u.name}'s role`,
++      `Couldn't revoke ${u.name}'s access`,
+     );
+   },
+ 
+--- a/apps/dashboard/src/lib/types.ts
++++ b/apps/dashboard/src/lib/types.ts
+@@ -50,7 +40,10 @@
+   settings: DeviceSettings;
+ }
+ 
+-export type Role = "Admin" | "User" | "Temporary user" | "Guest";
++export type Role = "Admin" | "User" | "Temporary user";
++
++/** What an invited person may do: everything, everything a user does, or watching only. */
++export type Access = "full" | "user" | "view";
+ 
+ export interface Session {
+   id: string;
+@@ -88,21 +85,11 @@
+   passwordDetail?: string;
+ }
+ 
+-export interface GuestLink {
+-  id: string;
+-  label: string;
+-  url: string;
+-  deviceId: string;
+-  access: "View only" | "Full control";
+-  expires: string;
+-  uses: string;
+-}
+-
+ export interface AuditEvent {
+   id: string;
+   time: string;
+   user: string;
+-  tag: "Guest link" | "Session" | "Power" | "Sign-in" | "Settings" | "User";
++  tag: "Invite" | "Session" | "Power" | "Sign-in" | "Settings" | "User";
+   text: string;
+   target: string;
+   ip: string;
+@@ -171,82 +158,126 @@
+ 
+ export type ConnectPhase = "waking" | "approval" | "connecting";
+ 
+-// ---------- defaults ----------
+-// Policy defaults for a new server. Fields that describe a specific installation start empty.
+-
+-export const defaultServerSettings = {
+-  serverName: "",
+-  publicAddress: "",
+-  defQuality: "Balanced",
+-  defFrameRate: "60 fps",
+-  defAudio: true,
+-  defResolution: "Match window",
+-  defCodec: "Auto",
+-  defClipboard: "Both ways",
+-  defLockMouse: true,
+-  defCursor: false,
+-  maxSession: "No limit",
+-  idleDisconnect: "After 30 min",
+-  consent: "Never",
+-  fileTransfer: true,
+-  record: false,
+-  keepRecordings: "30 days",
+-  webAccess: "LAN only",
+-  webrtc: true,
+-  turn: "",
+-  upnp: false,
+-  twoStep: true,
+-  approveDevices: true,
+-  lockOnDisconnect: true,
+-  idleTimeout: "1 hour",
+-  lockout: "5 failed tries",
+-  staySignedIn: "7 days",
+-  passwordLength: "12 characters",
+-  newAccounts: "Invite only",
+-  defaultRole: "User",
+-  tempExpire: "After 7 days",
+-  guestExpire: "After 24 hours",
+-  smtp: "",
+-  emailOffline: true,
+-  emailNewPlace: true,
+-  webhook: "",
+-  channel: "Stable",
+-  checkUpdates: true,
+-  keepHistory: "90 days",
++// ---------- settings ----------
++// Every setting uses the key and the default of the Moonlight Web engine (linckosz/moonlight-web,
++// main), as a flat object per scope. docs/settings.md lists each key, its scope and what is
++// supported. The labels, options and limits that draw the controls live in settings.ts.
++
++export type SettingValue = string | number | boolean;
++export type SettingScope = "global" | "device" | "session";
++
++/**
++ * Global scope: the server's `server.json`, owner only. Saved with `backend.saveServer`.
++ * The last block holds the defaults a new browser or device starts from; they also seed
++ * `defaultSessionSettings` and `defaultDeviceSettings` when saved.
++ */
++export const defaultGlobalSettings = {
++  // Server
++  instance_name: "",
++  http_port: 80,
++  https_port: 443,
++  autostart_enabled: false,
++  cert_auth_enabled: false,
++  pair_request_internet: false,
++  // Network
++  internet_access_enabled: false,
++  upnp_enabled: true,
++  ice_udp_mux: true,
++  stun_server: "",
++  transport_mode: "auto",
++  packet_marking: true,
++  auto_ip_detection: true,
++  lan_http_short_approval: true,
++  lan_http_short_hours: 8,
++  // Sessions
++  multi_session_enabled: false,
++  multi_session_level: "full",
++  viewer_mic_allowed: true,
++  stream_notifications: true,
++  virtual_display_exclusive: false,
++  remote_desktop_return: true,
++  keyboard_host_layout: false,
++  // Diagnostics
++  debug_mode: false,
++  verbose_logs: false,
++  // Defaults for new browsers and devices
++  stream_preset: "balanced",
++  stream_resolution: "auto-balanced",
++  stream_fps: 0,
++  stream_bitrate_auto: true,
++  video_enhancement: "on",
++  video_codec: "auto",
++  hdr_enabled: false,
++  chroma_444_enabled: false,
++  mute_host_audio: true,
++  gaming_mode: false,
++  show_performance_stats: false,
++  // Remote's own key: not part of the engine.
++  check_updates: true,
+ };
+ 
+-export type ServerSettings = typeof defaultServerSettings;
+-
++export type GlobalSettings = typeof defaultGlobalSettings;
++/** What `backend.saveServer` receives. */
++export type ServerSettings = GlobalSettings;
++export const defaultServerSettings = defaultGlobalSettings;
++
++/**
++ * Device scope: how the host machine is captured and what happens on it. Kept per device and saved
++ * with `backend.saveDeviceSettings`.
++ */
++export const defaultDeviceSettings = {
++  video_codec: "auto",
++  hdr_enabled: false,
++  chroma_444_enabled: false,
++  mute_host_audio: true,
++  audio_source: "all",
++  quit_app_on_stop: false,
++  others_off: false,
++};
++
++export type DeviceSettings = typeof defaultDeviceSettings;
++
++/** Session scope: this browser's choices for one device, kept in localStorage. */
+ export const defaultSessionSettings = {
+-  quality: "Balanced",
+-  resolution: "Match window",
+-  scaling: "Fit to window",
+-  frameRate: "60 fps",
+-  monitor: "Primary display",
+-  cursor: false,
+-  hdr: false,
+-  audio: true,
+-  output: "Default",
+-  mic: false,
+-  clipboard: "Both ways",
+-  fileTransfer: true,
+-  mouseMode: "Absolute",
+-  lockMouse: true,
+-  shortcuts: true,
+-  layout: "Match remote",
+-  swapButtons: false,
+-  reverseScroll: false,
+-  gamepads: true,
+-  viewOnly: false,
+-  blankScreen: false,
+-  blockInput: false,
+-  codec: "Auto",
+-  stats: false,
++  stream_preset: "balanced",
++  stream_resolution: "auto-balanced",
++  stream_height: 1080,
++  stream_custom_width: 1920,
++  stream_custom_height: 1080,
++  stream_fps: 0,
++  stream_bitrate: 20000,
++  stream_bitrate_auto: true,
++  video_enhancement: "on",
++  tearing_enabled: true,
++  show_performance_stats: false,
++  fullscreen_on_start: false,
++  hide_fs_handle: false,
++  gaming_mode: false,
++  mouse_sensitivity: 1,
++  invert_wheel: false,
++  cmd_ctrl_swap: false,
++  fullscreen_all_keys: false,
++  touch_screen: false,
++  touch_sensitivity: 2.2,
++  touch_pad_mode: "auto",
++  touch_pad_scale: 0.85,
++  touch_pad_opacity: 0.7,
++  touch_pad_vibrate: true,
++  touch_pad_outside: "mouse",
++  power_save: false,
++  mic_enabled: false,
++  mic_quality: "voice",
+ };
+ 
+ export type SessionSettings = typeof defaultSessionSettings;
+ 
+-export const defaultDeviceSettings: DeviceSettings = { resolution: "Match window", frameRate: "60 fps", quality: "Balanced", audio: true, clipboard: true, shortcuts: false, files: true };
++/** Keep only the known keys of a stored object, with the right type, filling gaps from `defaults`. */
++export function normalizeSettings<T extends Record<string, SettingValue>>(defaults: T, raw: unknown): T {
++  const out: Record<string, SettingValue> = { ...defaults };
++  if (raw && typeof raw === "object")
++    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) if (k in defaults && typeof v === typeof defaults[k]) out[k] = v as SettingValue;
++  return out as T;
++}
+ 
+ export const defaultBackupSettings = { auto: true, schedule: "Daily at 03:00", keep: "Last 14", location: "" };
+ export type BackupSettings = typeof defaultBackupSettings;
+--- a/apps/dashboard/src/pages/users.tsx
++++ b/apps/dashboard/src/pages/users.tsx
+@@ -1,46 +1,25 @@
+ import { useState } from "react";
+ import { Badge } from "@cloudflare/kumo/components/badge";
+ import { Button } from "@cloudflare/kumo/components/button";
+-import { DropdownMenu } from "@cloudflare/kumo/components/dropdown";
+ import { Empty } from "@cloudflare/kumo/components/empty";
+ import { Table } from "@cloudflare/kumo/components/table";
+-import { DotsThreeVerticalIcon, LinkIcon, TrashIcon, UserPlusIcon, UsersThreeIcon } from "@phosphor-icons/react";
+-import type { Role, User } from "../lib/types";
++import { UserPlusIcon, UsersThreeIcon } from "@phosphor-icons/react";
++import type { Access, User } from "../lib/types";
+ import { actions, openDialog, useStore } from "../lib/store";
+-import { Avatar, Card, ConfirmDialog, PageHeader, SearchInput, SectionHeading } from "../components/common";
++import { Avatar, Card, ConfirmDialog, PageHeader, SearchInput } from "../components/common";
+ import { AppShell } from "../components/shell";
+ import { RoleBadge } from "./sessions";
+ 
+-const roles: Role[] = ["Admin", "User", "Temporary user", "Guest"];
++const accessLabel: Record<Access, string> = { full: "Full Access", user: "User Access", view: "View Only" };
+ 
+-function UserMenu({ user, onRemove }: { user: User; onRemove: () => void }) {
+-  return (
+-    <DropdownMenu>
+-      <DropdownMenu.Trigger render={<Button variant="ghost" shape="square" aria-label={`Actions for ${user.name}`} icon={<DotsThreeVerticalIcon weight="bold" />} />} />
+-      <DropdownMenu.Content align="end" className="w-52">
+-        <DropdownMenu.Sub>
+-          <DropdownMenu.SubTrigger>Change role</DropdownMenu.SubTrigger>
+-          <DropdownMenu.SubContent>
+-            {roles.map((r) => (
+-              <DropdownMenu.Item key={r} selected={user.role === r} onClick={() => user.role !== r && actions.changeRole(user.id, r)}>
+-                {r}
+-              </DropdownMenu.Item>
+-            ))}
+-          </DropdownMenu.SubContent>
+-        </DropdownMenu.Sub>
+-        <DropdownMenu.Separator />
+-        <DropdownMenu.Item variant="danger" icon={<TrashIcon />} onClick={onRemove}>
+-          Remove user
+-        </DropdownMenu.Item>
+-      </DropdownMenu.Content>
+-    </DropdownMenu>
+-  );
++function AccessBadge({ user }: { user: User }) {
++  if (!user.access) return <span className="text-base text-kumo-subtle">{user.role === "Admin" ? "Owner" : "Not set"}</span>;
++  return <Badge variant={user.access === "full" ? "warning" : user.access === "view" ? "outline" : "secondary"}>{accessLabel[user.access]}</Badge>;
+ }
+ 
+ export function UsersPage() {
+   const users = useStore((s) => s.users);
+-  const links = useStore((s) => s.guestLinks);
+-  const devices = useStore((s) => s.devices);
++  const isOwner = useStore((s) => s.me?.role === "Admin");
+   const [search, setSearch] = useState("");
+   const [removing, setRemoving] = useState<User | null>(null);
+   const [removeOpen, setRemoveOpen] = useState(false);
+@@ -124,77 +114,12 @@
+         )}
+       </Card>
+ 
+-      <section className="grid grid-cols-[minmax(0,1fr)] gap-3 pt-2">
+-        <SectionHeading
+-          title="Guest links"
+-          description="Temporary access without an account."
+-          actions={
+-            <Button icon={<LinkIcon />} onClick={() => openDialog("share")}>
+-              Create link
+-            </Button>
+-          }
+-        />
+-        <Card>
+-          {links.length === 0 ? (
+-            <Empty size="sm" icon={<LinkIcon size={32} className="text-kumo-inactive" />} title="No guest links" description="Links you create show up here until they expire." className="py-10" />
+-          ) : (
+-            <div className="overflow-x-auto whitespace-nowrap">
+-              <Table>
+-                <Table.Header>
+-                  <Table.Row>
+-                    <Table.Head>Link</Table.Head>
+-                    <Table.Head className="hidden lg:table-cell">Device</Table.Head>
+-                    <Table.Head className="hidden sm:table-cell">Access</Table.Head>
+-                    <Table.Head className="hidden md:table-cell">Expires</Table.Head>
+-                    <Table.Head className="hidden xl:table-cell">Uses</Table.Head>
+-                    <Table.Head>
+-                      <span className="sr-only">Actions</span>
+-                    </Table.Head>
+-                  </Table.Row>
+-                </Table.Header>
+-                <Table.Body data-motion-list="">
+-                  {links.map((g) => (
+-                    <Table.Row key={g.id}>
+-                      <Table.Cell>
+-                        <div className="grid">
+-                          <span className="text-base text-kumo-default">{g.label}</span>
+-                          <span className="text-sm text-kumo-subtle">{g.url}</span>
+-                        </div>
+-                      </Table.Cell>
+-                      <Table.Cell className="hidden lg:table-cell">
+-                        <span className="text-base text-kumo-default">{devices.find((d) => d.id === g.deviceId)?.name ?? "Removed device"}</span>
+-                      </Table.Cell>
+-                      <Table.Cell className="hidden sm:table-cell">
+-                        <Badge variant={g.access === "View only" ? "secondary" : "warning"}>{g.access}</Badge>
+-                      </Table.Cell>
+-                      <Table.Cell className="hidden md:table-cell">
+-                        <span className="text-base text-kumo-default">{g.expires}</span>
+-                      </Table.Cell>
+-                      <Table.Cell className="hidden xl:table-cell">
+-                        <span className="text-base text-kumo-default tabular-nums">{g.uses}</span>
+-                      </Table.Cell>
+-                      <Table.Cell>
+-                        <div className="flex justify-end">
+-                          <Button variant="secondary-destructive" onClick={() => openDialog("revoke-link", { linkId: g.id })}>
+-                            Revoke
+-                          </Button>
+-                        </div>
+-                      </Table.Cell>
+-                    </Table.Row>
+-                  ))}
+-                </Table.Body>
+-              </Table>
+-            </div>
+-          )}
+-        </Card>
+-      </section>
+-
+       <ConfirmDialog
+         open={removeOpen}
+         onOpenChange={setRemoveOpen}
+-        title={`Remove ${removing?.name ?? "user"}?`}
++        title={`Revoke access for ${removing?.name ?? "this user"}?`}
+         description="They lose access right away and any session they have ends."
+-        confirm="Remove user"
++        confirm="Revoke access"
+         onConfirm={() => removing && actions.removeUser(removing.id)}
+       />
+     </AppShell>

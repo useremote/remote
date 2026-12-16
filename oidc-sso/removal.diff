@@ -1,0 +1,976 @@
+--- a/apps/dashboard/server/auth.ts
++++ b/apps/dashboard/server/auth.ts
+@@ -6,7 +6,6 @@
+ //   POST /api/auth/login/verify      passkey or security key, step 2: starts a session
+ //   POST /api/auth/login/password    email and password; may answer { needsCode } for the authenticator step
+ //   POST /api/auth/login/code        six-digit authenticator code after the password
+-//   GET  /api/auth/sso/start         single sign-on: off to the identity provider (callback in oidc.ts)
+ //   POST /api/auth/setup/options     create the account with a passkey, step 1 (only while there is no owner)
+ //   POST /api/auth/setup/verify      create the account with a passkey, step 2
+ //   POST /api/auth/setup/password    create the account with a password
+@@ -22,8 +21,6 @@
+ //   POST   /api/totp/setup           authenticator app, step 1: secret and QR code
+ //   POST   /api/totp/verify          authenticator app, step 2: confirm a code to turn it on
+ //   DELETE /api/totp                 turn the authenticator app off
+-//   PUT    /api/sso                  configure single sign-on
+-//   DELETE /api/sso                  turn single sign-on off
+ import type { IncomingMessage, ServerResponse } from "node:http";
+ import { randomBytes } from "node:crypto";
+ import {
+@@ -40,9 +37,8 @@
+ import { clearPending, peekPending, startPending, takePending, type Pending } from "./pending.ts";
+ import { checkNewPassword, DUMMY_HASH, hashPassword, verifyPassword } from "./password.ts";
+ import { accountLabel, groupSecret, newSecret, qrDataUrl, verifyCode } from "./totp.ts";
+-import { discover, redirectUri, start as startSso } from "./oidc.ts";
+ import { clientName, clientAddress, failedSignIn } from "./activity.ts";
+-import { changeCredentials, createSession, requireRevision, endOtherSessions, endSession, freshVerification, load, identity, memberAccount, memberSession, recentlyVerified, sessionIsValid, update, type AuthData, type MemberAccount, type Owner, type StoredPasskey } from "./store.ts";
++import { changeCredentials, createSession, requireRevision, endOtherSessions, endSession, load, identity, memberAccount, memberSession, recentlyVerified, sessionIsValid, update, type AuthData, type MemberAccount, type Owner, type StoredPasskey } from "./store.ts";
+ 
+ // ---------- helpers ----------
+ 
+@@ -83,8 +79,6 @@
+     passkeys: listCredentials(d.passkeys),
+     password: d.password ? { changedAt: d.password.changedAt } : null,
+     totp: d.totp ? { enabledAt: d.totp.enabledAt } : null,
+-    sso: d.sso ? { issuer: d.sso.issuer, clientId: d.sso.clientId, linked: !!d.sso.subject } : null,
+-    redirectUri,
+   };
+ }
+ 
+@@ -201,7 +195,7 @@
+     send(res, 200, {
+       me: account ? { ...me(account), role: account.id === d.owner?.id ? "Admin" : "User" } : null,
+       setupNeeded: !d.owner,
+-      methods: { passkey: d.passkeys.length > 0, password: !!d.password, sso: !!d.sso },
++      methods: { passkey: d.passkeys.length > 0, password: !!d.password },
+     });
+   },
+ 
+@@ -277,10 +271,6 @@
+     });
+   },
+ 
+-  "GET /api/auth/sso/start": async (_req, res, _params, url) => {
+-    await startSso(res, url.searchParams.get("next"));
+-  },
+-
+   "POST /api/auth/setup/options": async (req, res) => {
+     const details = profile(await jsonBody<{ name: string; email: string }>(req));
+     const account = load();
+@@ -376,27 +366,6 @@
+     send(res, 204);
+   },
+ 
+-  "POST /api/auth/reverify/sso": async (req, res) => {
+-    const { next } = await jsonBody<{ next: string }>(req);
+-    if (typeof next !== "string" || !/^\/devices\/[a-zA-Z0-9_-]+\/terminal$/.test(next)) throw new HttpError(400, "Choose a terminal first.");
+-    checkStart("Single sign-on");
+-    await attempt("Single sign-on", req, () => startSso(res, next, sessionHash(req)));
+-  },
+-
+-  "POST /api/auth/reverify/sso/finish": async (req, res) => {
+-    const { next } = await jsonBody<{ next: string }>(req);
+-    await attempt("Single sign-on", req, async () => {
+-      const p = takePending(req, "reverify-sso");
+-      const proof = p.sso;
+-      if (!proof || p.session !== sessionHash(req) || proof.next !== next || !freshVerification(proof.authTime))
+-        throw new HttpError(403, "Single sign-on expired. Try again.");
+-      reverified(req, p.revision, "Single sign-on", d => {
+-        if (d.sso?.subject !== proof.subject) throw new HttpError(409, "The linked account changed. Start again.");
+-      }, proof.authTime);
+-    });
+-    send(res, 204, undefined, [clearPending]);
+-  },
+-
+   "PATCH /api/profile": async (req, res) => {
+     const d0 = load();
+     const details = profile(await jsonBody<{ name: string; email: string }>(req), !!d0.password);
+@@ -500,34 +469,5 @@
+     });
+     send(res, 200, settings(data));
+   },
+-
+-  "PUT /api/sso": async (req, res) => {
+-    const body = await jsonBody<{ issuer: string; clientId: string; clientSecret: string }>(req);
+-    const issuer = text(body.issuer);
+-    const clientId = text(body.clientId);
+-    const { sso, revision } = requireRecent(req);
+-    const suppliedSecret = text(body.clientSecret);
+-    const sameClient = sso?.issuer === issuer && sso.clientId === clientId;
+-    if (!issuer || !clientId) throw new HttpError(400, "Fill in the issuer URL and client ID.");
+-    if (!sameClient && !suppliedSecret) throw new HttpError(400, "Enter a client secret for this issuer and client ID.");
+-    if (clientId.length > 256 || suppliedSecret.length > 1024) throw new HttpError(400, "The client ID or secret is too long.");
+-    const doc = await discover(issuer);
+-    const d = changeAccount(req, revision, (d) => {
+-      const saved = sameClient && doc.issuer === issuer ? d.sso : null;
+-      const clientSecret = suppliedSecret || saved?.clientSecret;
+-      if (!clientSecret) throw new HttpError(400, "Enter a secret for the new issuer.");
+-      d.sso = { issuer: doc.issuer, clientId, clientSecret, subject: saved?.subject };
+-      return d;
+-    });
+-    send(res, 200, settings(d));
+-  },
+-
+-  "DELETE /api/sso": async (req, res) => {
+-    const data = changeAccount(req, load().revision, (d) => {
+-      d.sso = null;
+-      return d;
+-    });
+-    send(res, 200, settings(data));
+-  },
+ };
+ 
+--- a/apps/dashboard/server/app.ts
++++ b/apps/dashboard/server/app.ts
+@@ -10,7 +10,6 @@
+ import { HttpError, checkSameOrigin, cookies, send, type Routes } from "./http.ts";
+ import { protectedRoutes as authRoutes, publicRoutes } from "./auth.ts";
+ import { updateRoutes } from "./update.ts";
+-import { callback as ssoCallback } from "./oidc.ts";
+ import { mountEngine, deviceRoutes, memberDevices, revalidate } from "./devices.ts";
+ import { inviteRoutes, acceptRoutes, loginRoutes } from "./invites.ts";
+ import { memberRoutes } from "./members.ts";
+@@ -57,7 +56,7 @@
+     if (path === "/api/profile") activity(data.owner.id, data.owner.name, "User", "Profile updated", "", "", ip);
+     if (path === "/api/settings") activity(data.owner.id, data.owner.name, "Settings", "Global settings updated", "", "", ip);
+     if (path === "/api/update/channel") activity(data.owner.id, data.owner.name, "Settings", `Update channel set to ${load().updateChannel ?? "stable"}`, "", "", ip);
+-    if (/^\/api\/(passkeys|password|totp|sso)(\/|$)/.test(path) && !path.endsWith("/options") && !path.endsWith("/setup"))
++    if (/^\/api\/(passkeys|password|totp)(\/|$)/.test(path) && !path.endsWith("/options") && !path.endsWith("/setup"))
+       activity(data.owner.id, data.owner.name, "Sign-in", "Sign-in settings changed", "", "", ip);
+   }
+ }
+@@ -115,7 +114,6 @@
+     try {
+       if (/^\/(?:api\/)?(?:guest|join|share|player)(?:\/|$)/i.test(path)) throw new HttpError(410, "This link is no longer supported.");
+       if (path === "/api" || path.startsWith("/api/")) await api(req, res, path, url);
+-      else if (path === "/auth/oidc/callback" && req.method === "GET") await ssoCallback(req, res, url);
+       else await staticFile(req, res, path, dev);
+     } catch (e) {
+       if (res.headersSent) return res.destroy();
+--- a/apps/dashboard/server/store.ts
++++ b/apps/dashboard/server/store.ts
+@@ -32,14 +32,6 @@
+   transports?: string[];
+   createdAt: string;
+   lastUsedAt?: string;
+-}
+-
+-export interface SsoSettings {
+-  issuer: string;
+-  clientId: string;
+-  clientSecret: string;
+-  /** The identity provider's id for the owner, saved on the first single sign-on. */
+-  subject?: string;
+ }
+ 
+ export type Access = "full" | "user" | "view";
+@@ -107,7 +99,6 @@
+   password: { hash: string; changedAt: string } | null;
+   /** Authenticator app, asked for after the password. lastStep stops a code being used twice. */
+   totp: { secret: string; enabledAt: string; lastStep: number } | null;
+-  sso: SsoSettings | null;
+   sessions: Record<string, { createdAt: number; verifiedAt?: number; expiresAt: number; client?: string; member?: string }>;
+   /**
+    * Elevated keys are opt-in for members, like file transfers. Files written before that have no marker: their
+@@ -121,7 +112,7 @@
+   updateChannel?: Channel;
+ }
+ 
+-const empty = (): AuthData => ({ devices: [], grants: [], server: {}, revision: "", owner: null, passkeys: [], password: null, totp: null, sso: null, sessions: {}, elevatedOptIn: true, schema: AUTH_SCHEMA });
++const empty = (): AuthData => ({ devices: [], grants: [], server: {}, revision: "", owner: null, passkeys: [], password: null, totp: null, sessions: {}, elevatedOptIn: true, schema: AUTH_SCHEMA });
+ 
+ /**
+  * Every grant gets an explicit `elevated` value, so builds that read a missing value differently agree (A-1: dashboards
+@@ -165,6 +156,8 @@
+       const storedChannel: unknown = data.updateChannel;
+       if (storedChannel === "beta" || storedChannel === "experimental") data.updateChannel = "dev";
+       normalizeElevated(data);
++      // Single sign-on was removed. Drop its saved client secret.
++      delete (data as { sso?: unknown }).sso;
+       // Existing files predate revisions. Keep their sessions valid until an edit.
+       cached = { key, data: { ...empty(), ...data, revision: data.revision ?? data.owner?.id ?? "" } };
+     }
+@@ -226,14 +219,14 @@
+  * when the owner last proved who they are: now for a password or passkey, the provider's auth_time for single sign-on
+  * (null when the provider didn't confirm a fresh sign-in, so the session must re-verify before sensitive changes).
+  */
+-export function createSession(revision: string, finish?: (data: AuthData) => void, ip = "", client = "", verifiedAt: number | null = Date.now()): string {
++export function createSession(revision: string, finish?: (data: AuthData) => void, ip = "", client = "", verifiedAt?: number | null): string {
+   const token = newToken();
+   const now = Date.now();
+   const owner = update((d) => {
+     requireRevision(d, revision);
+     finish?.(d);
+     if (!d.owner) throw new HttpError(401, "Sign in again.");
+-    d.sessions[hashToken(token)] = { client, createdAt: now, ...(verifiedAt === null ? {} : { verifiedAt }), expiresAt: now + config.sessionMs };
++    d.sessions[hashToken(token)] = { client, createdAt: now, ...(verifiedAt === null ? {} : { verifiedAt: verifiedAt ?? now }), expiresAt: now + config.sessionMs };
+     return d.owner;
+   });
+   activity(owner.id, owner.name, "Sign-in", "Owner signed in", "", "", ip);
+--- a/apps/dashboard/server/pending.ts
++++ b/apps/dashboard/server/pending.ts
+@@ -7,10 +7,9 @@
+ import { load, requireRevision, type Owner } from "./store.ts";
+ 
+ export interface Pending {
+-  kind: "login" | "reverify" | "reverify-sso" | "first" | "add" | "code" | "totp-setup";
++  kind: "login" | "reverify" | "first" | "add" | "code" | "totp-setup";
+   /** Re-verification belongs to one existing owner session. */
+   session?: string;
+-  sso?: { subject: string; authTime: number; next: string };
+   revision: string;
+   expiresAt: number;
+   /** WebAuthn challenge. */
+@@ -44,7 +43,7 @@
+   const p = id ? pending.get(id) : undefined;
+   if (!id || !p || p.kind !== kind || p.expiresAt <= Date.now()) {
+     if (id) pending.delete(id);
+-    throw new HttpError(400, kind === "code" || kind === "totp-setup" || kind === "reverify-sso" ? "That step expired. Start again." : "The passkey prompt expired. Try again.");
++    throw new HttpError(400, kind === "code" || kind === "totp-setup" ? "That step expired. Start again." : "The passkey prompt expired. Try again.");
+   }
+   requireRevision(load(), p.revision);
+   return [id, p];
+--- a/apps/dashboard/server/reset.ts
++++ b/apps/dashboard/server/reset.ts
+@@ -34,7 +34,6 @@
+   d.passkeys = [];
+   d.password = null;
+   d.totp = null;
+-  d.sso = null;
+   d.sessions = {};
+   d.devices = [];
+   d.grants = [];
+--- a/apps/dashboard/server/devices.ts
++++ b/apps/dashboard/server/devices.ts
+@@ -109,6 +109,7 @@
+     hardware: { processor: label(h.hardware?.processor, 160), graphics: label(h.hardware?.graphics, 512),
+       ramMiB: seconds(h.hardware?.ramMiB), engine: label(h.hardware?.engine, 40)?.match(/^[a-f0-9]{40}$/i)?.[0] },
+     os: label(h.os, 100), version: label(h.version, 32), codecs: readEncoders((h as { codecs?: unknown }).codecs),
++    liveAccess: h.liveAccess === true,
+     nativeTouch: (h as { nativeTouch?: unknown }).nativeTouch === true,
+     virtualDisplay: readVirtualDisplay((h as { virtualDisplay?: unknown }).virtualDisplay) };
+ }
+@@ -862,7 +867,7 @@
+   const base = { id: o.id, name: o.name, initials: initial(o.name), role: "Admin", you };
+   if (!you) return base;
+   return { ...base, email: o.email, lastActive,
+-    methods: [d.password && "Password", d.passkeys.length && "Passkey", d.totp && "Authenticator", d.sso?.subject && "SSO"].filter(Boolean).join(", ") };
++    methods: [d.password && "Password", d.passkeys.length && "Passkey", d.totp && "Authenticator"].filter(Boolean).join(", ") };
+ }
+ 
+ const grantStatus = (g: Grant) => !active(g) ? "Expired" : g.accepted ? "Active" : g.pendingApproval ? "Awaiting approval" : "Invited";
+--- a/apps/dashboard/server/auth.test.ts
++++ b/apps/dashboard/server/auth.test.ts
+@@ -95,50 +95,6 @@
+   assert.equal(load().totp, null);
+ });
+ 
+-test("SSO binds a verified email once and isolates credentials by issuer and client", async (t) => {
+-  const issuer = "https://issuer.example.test";
+-  const clientId = "dashboard";
+-  let claims: Record<string, unknown> = {};
+-  let duringExchange: (() => void) | undefined;
+-  t.mock.method(globalThis, "fetch", async (url: string) => {
+-    if (url === issuer + "/.well-known/openid-configuration") {
+-      return Response.json({ issuer, authorization_endpoint: issuer + "/authorize", token_endpoint: issuer + "/token" });
+-    }
+-    assert.equal(url, issuer + "/token");
+-    duringExchange?.();
+-    return Response.json({ id_token: "test." + Buffer.from(JSON.stringify(claims)).toString("base64url") + ".test" });
+-  });
+-
+-  const settings = { issuer, clientId };
+-  assert.equal((await request("/api/sso", "PUT", { ...settings, clientSecret: "fixture" })).status, 200);
+-  assert.equal((await request("/api/sso", "PUT", settings)).status, 200);
+-  assert.equal((await request("/api/sso", "PUT", { ...settings, issuer: issuer + "/other" })).status, 400);
+-  assert.equal((await request("/api/sso", "PUT", { ...settings, clientId: "other" })).status, 400);
+-  assert.equal(load().sso?.clientSecret, "fixture");
+-
+-  async function signIn(extra: Record<string, unknown>) {
+-    const start = await request("/api/auth/sso/start");
+-    const params = new URL(start.headers.get("location")!).searchParams;
+-    claims = { iss: issuer, aud: clientId, exp: Date.now() / 1000 + 60, sub: "owner", nonce: params.get("nonce"), ...extra };
+-    const response = await request("/auth/oidc/callback?code=test&state=" + params.get("state"), "GET", undefined, firstCookie(start));
+-    return response.headers.get("location");
+-  }
+-
+-  for (const verified of [undefined, false, "true"]) {
+-    assert.match((await signIn({ email, email_verified: verified }))!, /^\/sign-in/);
+-    assert.equal(load().sso?.subject, undefined);
+-  }
+-  assert.equal(await signIn({ email, email_verified: true }), "/devices");
+-  assert.equal((await request("/api/sso", "PUT", { ...settings, clientSecret: "rotated" })).status, 200);
+-  assert.equal(load().sso?.subject, "owner");
+-  assert.equal(await signIn({}), "/devices");
+-  assert.match((await signIn({ sub: "other", email, email_verified: true }))!, /^\/sign-in/);
+-  const count = Object.keys(load().sessions).length;
+-  duringExchange = () => changeCredentials(load().revision, (data) => { data.sso = null; });
+-  assert.match((await signIn({}))!, /^\/sign-in/);
+-  assert.equal(Object.keys(load().sessions).length, count);
+-});
+-
+ test("sign-ins, refused attempts and sign-outs are logged with the address, after the session is saved", async () => {
+   type Event = { user: string; tag: string; text: string; ip: string };
+   const events = async () => ((await (await request("/api/dashboard")).json()) as { events: Event[] }).events;
+--- a/apps/dashboard/server/reverify.test.ts
++++ b/apps/dashboard/server/reverify.test.ts
+@@ -96,62 +96,6 @@
+   assert.ok(load().sessions[key]!.verifiedAt);
+ });
+ 
+-test("SSO requires a fresh provider sign-in and a single-use return to the original Strict session", async t => {
+-  stale();
+-  const issuer = "https://id.example.test";
+-  const next = "/devices/test/terminal";
+-  update(d => { d.sso = { issuer, clientId: "remote", clientSecret: "fixture", subject: "owner" }; });
+-  let claims: object;
+-  t.mock.method(globalThis, "fetch", async (url: string) => url.endsWith("/token")
+-    ? Response.json({ id_token: "test." + Buffer.from(JSON.stringify(claims)).toString("base64url") + ".test" })
+-    : Response.json({ issuer, authorization_endpoint: issuer + "/authorize", token_endpoint: issuer + "/token" }));
+-  async function callback(age: number | undefined, sub = "owner") {
+-    const start = await post("sso", { next });
+-    const params = new URL((await start.json() as { url: string }).url).searchParams;
+-    assert.equal(params.get("prompt"), "login");
+-    assert.equal(params.get("max_age"), "0");
+-    const now = Math.floor(Date.now() / 1000);
+-    claims = { iss: issuer, aud: "remote", exp: now + 60, nonce: params.get("nonce"), sub, auth_time: age === undefined ? undefined : now - age };
+-    return request("/auth/oidc/callback?code=test&state=" + params.get("state"), cookie(start));
+-  }
+-  for (const age of [undefined, 60, -60])
+-    assert.equal((await callback(age)).headers.get("location"), next + "?reverify=failed");
+-  assert.equal((await callback(0, "other")).headers.get("location"), next + "?reverify=failed");
+-  const foreign = cookie(await callback(0), 1);
+-  assert.equal((await post("sso/finish", { next }, other + "; " + foreign)).status, 403);
+-  const res = await callback(0);
+-  assert.equal(res.headers.get("location"), next + "?reverify=sso");
+-  assert.ok(Object.values(load().sessions).every(s => !s.verifiedAt));
+-  const proof = session + "; " + cookie(res, 1);
+-  assert.equal((await post("sso/finish", { next }, proof)).status, 204);
+-  assert.equal((await post("sso/finish", { next }, proof)).status, 400);
+-  assert.ok(load().sessions[key]!.verifiedAt);
+-  assert.equal(Object.keys(load().sessions).length, 2);
+-});
+-
+-test("an SSO sign-in counts as a fresh verification only when the provider authenticated during the flow", async t => {
+-  const issuer = "https://id.example.test";
+-  update(d => { d.sso = { issuer, clientId: "remote", clientSecret: "fixture", subject: "owner" }; });
+-  let claims: object;
+-  t.mock.method(globalThis, "fetch", async (url: string) => url.endsWith("/token")
+-    ? Response.json({ id_token: "test." + Buffer.from(JSON.stringify(claims)).toString("base64url") + ".test" })
+-    : Response.json({ issuer, authorization_endpoint: issuer + "/authorize", token_endpoint: issuer + "/token" }));
+-  async function signIn(age: number | undefined) {
+-    const start = await request("/api/auth/sso/start", "");
+-    const params = new URL(start.headers.get("location")!).searchParams;
+-    const now = Math.floor(Date.now() / 1000);
+-    claims = { iss: issuer, aud: "remote", exp: now + 60, nonce: params.get("nonce"), sub: "owner", auth_time: age === undefined ? undefined : now - age };
+-    const res = await request("/auth/oidc/callback?code=test&state=" + params.get("state"), cookie(start));
+-    const signedIn = res.headers.getSetCookie().map(c => c.split(";")[0]!).find(c => c.startsWith("__Host-remote_session=") && c.length > 25);
+-    assert.ok(signedIn, "the sign-in itself succeeds either way");
+-    return load().sessions[hashToken(signedIn.split("=")[1]!)]!;
+-  }
+-  // No auth_time, an earlier provider session (before this flow started), or one too old: signed in, but not verified.
+-  for (const age of [undefined, 60, 10 * 60]) assert.equal((await signIn(age)).verifiedAt, undefined, `auth_time ${age} isn't fresh`);
+-  const fresh = await signIn(0);
+-  assert.ok(fresh.verifiedAt && Date.now() - fresh.verifiedAt < 5000, "a sign-in the provider just checked is fresh");
+-});
+-
+ test("wrong passwords share the sign-in rate limit", async t => {
+   stale();
+   const later = Date.now() + 16 * 60_000;
+--- a/apps/dashboard/server/terminal.test.ts
++++ b/apps/dashboard/server/terminal.test.ts
+@@ -142,7 +142,7 @@
+   });
+   const cookie = "__Host-remote_session=" + member;
+   assert.equal((await api("/api/dashboard", "GET", undefined, cookie)).status, 200, "signed-in member");
+-  for (const path of ["options", "verify", "password", "sso", "sso/finish"]) {
++  for (const path of ["options", "verify", "password"]) {
+     assert.equal((await api("/api/auth/reverify/" + path, "POST", {}, cookie)).status, 404);
+   }
+   const asked = await ticket(id, cookie);
+--- a/apps/dashboard/src/components/confirm-identity.tsx
++++ b/apps/dashboard/src/components/confirm-identity.tsx
+@@ -4,21 +4,18 @@
+ import { useEffect, useState } from "react";
+ import { Button } from "@cloudflare/kumo/components/button";
+ import { Dialog } from "@cloudflare/kumo/components/dialog";
+-import { FingerprintIcon, IdentificationCardIcon } from "@phosphor-icons/react";
++import { FingerprintIcon } from "@phosphor-icons/react";
+ import { authenticatePasskey, call, setStepUpHandler } from "../lib/remote-backend";
+ import type { AuthSettings } from "../lib/types";
+ import { AuthenticatorCode, CurrentPassword } from "../pages/sign-in";
+ 
+ export type Methods = AuthSettings & { passkeys: unknown[] };
+ 
+-/**
+- * The dialog itself. `methods` opens it. Single sign-on leaves the page, so it is offered only where the page can finish
+- * the proof when it comes back (`ssoNext`, the terminal).
+- */
+-export function ConfirmIdentity({ methods, description, cancel, retry, ssoNext }: {
+-  methods?: Methods; description: string; cancel: () => void; retry: () => void; ssoNext?: string;
++/** The dialog itself. `methods` opens it. */
++export function ConfirmIdentity({ methods, description, cancel, retry }: {
++  methods?: Methods; description: string; cancel: () => void; retry: () => void;
+ }) {
+-  const [busy, setBusy] = useState<"passkey" | "password" | "sso" | null>(null);
++  const [busy, setBusy] = useState<"passkey" | "password" | null>(null);
+   const [password, setPassword] = useState("");
+   const [code, setCode] = useState("");
+   const [error, setError] = useState("");
+@@ -36,11 +33,6 @@
+     setBusy(method);
+     setError("");
+     try {
+-      if (method === "sso") {
+-        const { url } = await call<{ url: string }>("POST", "/api/auth/reverify/sso", { next: ssoNext });
+-        location.assign(url);
+-        return;
+-      }
+       if (method === "passkey") await authenticatePasskey("reverify");
+       else await call("POST", "/api/auth/reverify/password", { password, code });
+       reset();
+@@ -73,9 +65,6 @@
+               Continue with passkey
+             </Button>
+           )}
+-          {ssoNext && methods?.sso?.linked && (
+-            <Button className="w-full justify-center" icon={<IdentificationCardIcon />} disabled={!!busy} loading={busy === "sso"} onClick={() => void confirm("sso")}>Single sign-on</Button>
+-          )}
+           <Button className="w-full justify-center" variant="ghost" disabled={!!busy} onClick={close}>Cancel</Button>
+         </div>
+       </Dialog>
+--- a/apps/dashboard/src/lib/backend.ts
++++ b/apps/dashboard/src/lib/backend.ts
+@@ -1,5 +1,5 @@
+ // Dashboard boundary for the same-origin server and stream client.
+-import type { Access, ConnectPhase, Device, DeviceSettings, DeviceType, Me, ReleaseCheck, ServerSettings, SignInMethods, SsoConfig } from "./types";
++import type { Access, ConnectPhase, Device, DeviceSettings, DeviceType, Me, ReleaseCheck, ServerSettings, SignInMethods } from "./types";
+ import type { DevicePolicy, GrantPermissions, TemporaryPermissionRequest } from "./types";
+ 
+ /** A computer waiting to be paired, as the dashboard server saw it connect. Only the owner sees this. */
+@@ -21,7 +21,7 @@
+ }
+ 
+ /** A password sign-in may need the authenticator code next; single sign-on leaves the page. */
+-export type SignInResult = Me | "needs-code" | "redirecting";
++export type SignInResult = Me | "needs-code";
+ 
+ /** An invitation. Only the owner may send one. The invited account is always a User. */
+ export interface InviteRequest {
+@@ -89,7 +90,7 @@
+   /** Called once at startup. Resolve with the signed-in user if a session already exists, or null. */
+   restoreSession(): Promise<Me | null>;
+   /** Resolve with the signed-in user, "needs-code" for the authenticator step, or reject with a message to show. */
+-  signIn(method: "passkey" | "password" | "sso", email: string, password?: string): Promise<SignInResult>;
++  signIn(method: "passkey" | "password", email: string, password?: string): Promise<SignInResult>;
+   /** The six-digit authenticator code after a password. */
+   verifyCode(code: string): Promise<Me>;
+   signOut(): Promise<void>;
+@@ -107,8 +108,6 @@
+   startAuthenticator(): Promise<{ qr: string; secret: string }>;
+   confirmAuthenticator(code: string): Promise<void>;
+   disableAuthenticator(): Promise<void>;
+-  saveSso(config: SsoConfig): Promise<void>;
+-  disableSso(): Promise<void>;
+ 
+   // server
+   /** Releases on GitHub newer than this dashboard, newest first. The dashboard cannot install them; its owner updates the deployment. */
+--- a/apps/dashboard/src/lib/remote-backend.ts
++++ b/apps/dashboard/src/lib/remote-backend.ts
+@@ -95,7 +95,7 @@
+   return me;
+ }
+ 
+-let status: { setupNeeded: boolean; methods: SignInMethods } = { setupNeeded: false, methods: { passkey: false, password: false, sso: false } };
++let status: { setupNeeded: boolean; methods: SignInMethods } = { setupNeeded: false, methods: { passkey: false, password: false } };
+ 
+ async function register(path: string, body: unknown, kind: "passkey" | "key", name = "") {
+   const optionsJSON = await call<RegistrationOptions>("POST", `${path}/options`, body);
+@@ -126,8 +126,6 @@
+   | "startAuthenticator"
+   | "confirmAuthenticator"
+   | "disableAuthenticator"
+-  | "saveSso"
+-  | "disableSso"
+   | "checkForUpdates"
+ >;
+ 
+@@ -145,12 +143,6 @@
+   },
+ 
+   async signIn(method, email, password) {
+-    if (method === "sso") {
+-      if (!status.methods.sso) throw new Error("Single sign-on isn't set up yet. Sign in another way, then configure it in Account settings.");
+-      const next = new URLSearchParams(window.location.search).get("next") ?? "";
+-      window.location.assign(`/api/auth/sso/start?next=${encodeURIComponent(next)}`);
+-      return "redirecting";
+-    }
+     if (method === "password") {
+       const result = await call<{ me?: Me; needsCode?: boolean }>("POST", "/api/auth/login/password", { email, password });
+       return result.needsCode ? "needs-code" : signedIn(result.me!);
+@@ -205,14 +197,6 @@
+ 
+   async disableAuthenticator() {
+     show(await call<ServerSettings>("DELETE", "/api/totp"));
+-  },
+-
+-  async saveSso(config) {
+-    show(await call<ServerSettings>("PUT", "/api/sso", config));
+-  },
+-
+-  async disableSso() {
+-    show(await call<ServerSettings>("DELETE", "/api/sso"));
+   },
+ 
+   checkForUpdates() {
+--- a/apps/dashboard/src/lib/store.ts
++++ b/apps/dashboard/src/lib/store.ts
+@@ -12,7 +12,6 @@
+   type AuditEvent,
+   type AuthSettings,
+   type SignInMethods,
+-  type SsoConfig,
+   type Device,
+   type DevicePolicy,
+   type DeviceSettings,
+@@ -96,7 +95,7 @@
+   authReady: false,
+   me: null,
+   setupNeeded: false,
+-  signInMethods: { passkey: false, password: false, sso: false },
++  signInMethods: { passkey: false, password: false },
+   authSettings: null,
+   devices: [],
+   sessions: [],
+@@ -256,11 +255,10 @@
+   },
+ 
+   /** Resolves to "ok", "code" when the authenticator code is needed next, or false. */
+-  async signIn(method: "passkey" | "password" | "sso", email: string, password?: string): Promise<"ok" | "code" | false> {
++  async signIn(method: "passkey" | "password", email: string, password?: string): Promise<"ok" | "code" | false> {
+     try {
+       const result = await backend.signIn(method, email, password);
+       if (result === "needs-code") return "code";
+-      if (result === "redirecting") return "ok";
+       setState({ me: result });
+       return "ok";
+     } catch (e) {
+@@ -321,8 +319,6 @@
+ 
+   confirmAuthenticator: (code: string) => run(() => backend.confirmAuthenticator(code), "Couldn't turn on the authenticator app", "Authenticator app is on"),
+   disableAuthenticator: () => run(() => backend.disableAuthenticator(), "Couldn't turn off the authenticator app", "Authenticator app is off"),
+-  saveSso: (config: SsoConfig) => run(() => backend.saveSso(config), "Couldn't save single sign-on", "Single sign-on saved"),
+-  disableSso: () => run(() => backend.disableSso(), "Couldn't turn off single sign-on", "Single sign-on is off"),
+ 
+   async signOut() {
+     if (await run(() => backend.signOut(), "Couldn't sign out")) {
+--- a/apps/dashboard/src/lib/types.ts
++++ b/apps/dashboard/src/lib/types.ts
+@@ -348,22 +346,11 @@
+ export interface SignInMethods {
+   passkey: boolean;
+   password: boolean;
+-  sso: boolean;
+ }
+ 
+ /** What Account > Authentication shows besides the passkey list. Dates are ISO strings. */
+ export interface AuthSettings {
+   password: { changedAt: string } | null;
+   totp: { enabledAt: string } | null;
+-  sso: { issuer: string; clientId: string; linked: boolean } | null;
+-  /** The redirect URI to give the identity provider. */
+-  redirectUri: string;
+-}
+-
+-export interface SsoConfig {
+-  issuer: string;
+-  clientId: string;
+-  /** Empty keeps the saved secret. */
+-  clientSecret: string;
+-}
+-
++}
++
+--- a/apps/dashboard/src/pages/account.tsx
++++ b/apps/dashboard/src/pages/account.tsx
+@@ -230,56 +230,6 @@
+   );
+ }
+ 
+-function SsoForm({ onDone }: { onDone: () => void }) {
+-  const settings = useStore((s) => s.authSettings);
+-  const saved = settings?.sso;
+-  const [issuer, setIssuer] = useState(saved?.issuer ?? "");
+-  const [clientId, setClientId] = useState(saved?.clientId ?? "");
+-  const [clientSecret, setClientSecret] = useState("");
+-  const [busy, setBusy] = useState(false);
+-  return (
+-    <DialogForm
+-      title="Configure single sign-on"
+-      description="Sign in with your identity provider. The first time, your email there must match your Remote email."
+-      submit="Save"
+-      busy={busy}
+-      onCancel={onDone}
+-      onSubmit={async () => {
+-        setBusy(true);
+-        const ok = await actions.saveSso({ issuer: issuer.trim(), clientId: clientId.trim(), clientSecret: clientSecret.trim() });
+-        setBusy(false);
+-        if (ok) onDone();
+-      }}
+-      extra={
+-        saved && (
+-          <Button
+-            type="button"
+-            variant="ghost"
+-            onClick={async () => {
+-              if (await actions.disableSso()) onDone();
+-            }}
+-          >
+-            Turn off
+-          </Button>
+-        )
+-      }
+-    >
+-      <Input label={req("Issuer URL")} type="url" placeholder="https://auth.example.com/application/o/remote/" value={issuer} onChange={(e) => setIssuer(e.currentTarget.value)} required autoFocus />
+-      <Input label={req("Client ID")} placeholder="remote" value={clientId} onChange={(e) => setClientId(e.currentTarget.value)} required autoComplete="off" />
+-      <Input
+-        label={saved ? "Client secret" : req("Client secret")}
+-        type="password"
+-        placeholder={saved ? "Saved. Paste a new one to replace it" : "Paste the client secret"}
+-        value={clientSecret}
+-        onChange={(e) => setClientSecret(e.currentTarget.value)}
+-        required={!saved || undefined}
+-        autoComplete="off"
+-        description={`Redirect URI: ${settings?.redirectUri ?? `${window.location.origin}/auth/oidc/callback`}`}
+-      />
+-    </DialogForm>
+-  );
+-}
+-
+ // ---------- profile ----------
+ 
+ /** Mounts each time the dialog opens, so it always starts from the saved profile. */
+@@ -421,22 +371,14 @@
+           />
+         </Card>
+       </section>
+-      <AdvancedSection>
+-        <section className="grid grid-cols-[minmax(0,1fr)] gap-3">
+-          <SectionHeading title="More sign-in methods" />
+-          <Card>
+-            <Method icon={<KeyIcon />} name="Passkeys" detail="Only admins can add these." action={<Button disabled icon={<PlusIcon />}>Add passkey</Button>} />
+-            <Method icon={<ShieldCheckIcon />} name="Authenticator app" detail="Only admins can set this up." action={<Button disabled>Set up</Button>} />
+-            <Method icon={<UsbIcon />} name="Security key" detail="Only admins can add these." action={<Button disabled>Add key</Button>} />
+-          </Card>
+-        </section>
+-        <section className="grid grid-cols-[minmax(0,1fr)] gap-3">
+-          <SectionHeading title="Server sign-in" />
+-          <Card>
+-            <Method icon={<IdentificationCardIcon />} name="Single sign-on (OIDC)" detail="Only admins can change this." action={<Button disabled>Configure</Button>} />
+-          </Card>
+-        </section>
+-      </AdvancedSection>
++      <section className="grid grid-cols-[minmax(0,1fr)] gap-3">
++        <SectionHeading title="More sign-in methods" description="Only admins can set these up." />
++        <Card>
++          <Method icon={<KeyIcon />} name="Passkeys" detail="Sign in with your fingerprint, face or screen lock." action={<Button disabled icon={<PlusIcon />}>Add passkey</Button>} />
++          <Method icon={<ShieldCheckIcon />} name="Authenticator app" detail="Asks for an app code after your password." action={<Button disabled>Set up</Button>} />
++          <Method icon={<UsbIcon />} name="Security key" detail="A hardware key such as a YubiKey." action={<Button disabled>Add key</Button>} />
++        </Card>
++      </section>
+       <MethodDialog {...props("profile")}>{shown === "profile" && account && <MemberProfileForm account={account} onSaved={saved} onDone={() => setOpen(null)} />}</MethodDialog>
+       <MethodDialog {...props("password")}>{shown === "password" && account && <MemberPasswordForm hasPassword={!!account.password} onSaved={saved} onDone={() => setOpen(null)} />}</MethodDialog>
+     </AppShell>
+@@ -447,7 +389,7 @@
+ 
+ // ---------- page ----------
+ 
+-type Open = "profile" | "password" | "passkey" | "key" | "totp" | "sso" | null;
++type Open = "profile" | "password" | "passkey" | "key" | "totp" | null;
+ 
+ export function AccountPage() {
+   const isOwner = useStore((s) => s.me?.role === "Admin");
+@@ -516,9 +458,6 @@
+       </Row>
+     ));
+ 
+-  const sso = settings?.sso;
+-  const ssoHost = sso ? new URL(sso.issuer).host : "";
+-
+   return (
+     <AppShell crumbs={[{ label: "Account settings" }]}>
+       <PageHeader title="Account settings" />
+@@ -566,28 +499,14 @@
+             action={<Button onClick={() => show("key")}>Add key</Button>}
+           />
+           {credentialRows(keys)}
+-          </Card>
+-        </section>
+-      <section className="grid grid-cols-[minmax(0,1fr)] gap-3">
+-        <SectionHeading title="Server sign-in" description="Admins only." />
+-        <Card>
+-          <Method
+-            icon={<IdentificationCardIcon />}
+-            name="Single sign-on (OIDC)"
+-            detail={sso ? (sso.linked ? `Signs in through ${ssoHost}.` : `Set up with ${ssoHost}. Sign in once to link it.`) : "Let people sign in with your identity provider."}
+-            status={sso && on()}
+-            action={<Button onClick={() => show("sso")}>Configure</Button>}
+-          />
+         </Card>
+       </section>
+-      </AdvancedSection>
+ 
+       <MethodDialog {...dialogProps("profile")}>{shown === "profile" && <ProfileForm onDone={close} />}</MethodDialog>
+       <MethodDialog {...dialogProps("password")}>{shown === "password" && <PasswordForm hasPassword={!!settings?.password} onDone={close} />}</MethodDialog>
+       <MethodDialog {...dialogProps("passkey")}>{shown === "passkey" && <CredentialForm kind="passkey" onDone={close} />}</MethodDialog>
+       <MethodDialog {...dialogProps("key")}>{shown === "key" && <CredentialForm kind="key" onDone={close} />}</MethodDialog>
+       <MethodDialog {...dialogProps("totp")}>{shown === "totp" && <AuthenticatorForm onDone={close} />}</MethodDialog>
+-      <MethodDialog {...dialogProps("sso")}>{shown === "sso" && <SsoForm onDone={close} />}</MethodDialog>
+ 
+       <Dialog.Root open={renameOpen} onOpenChange={setRenameOpen}>
+         <Dialog size="base" className="p-8">
+--- a/apps/dashboard/src/pages/sign-in.tsx
++++ b/apps/dashboard/src/pages/sign-in.tsx
+@@ -1,17 +1,17 @@
+ import { BuildChannelBadge } from "../components/build-channel-badge";
+-import { useEffect, useState } from "react";
++import { useState } from "react";
+ import { Button } from "@cloudflare/kumo/components/button";
+ import { Input } from "@cloudflare/kumo/components/input";
+ import { LayerCard } from "@cloudflare/kumo/components/layer-card";
+ import { Text } from "@cloudflare/kumo/components/text";
+-import { FingerprintIcon, IdentificationCardIcon, PasswordIcon } from "@phosphor-icons/react";
++import { FingerprintIcon, PasswordIcon } from "@phosphor-icons/react";
+ import { actions, toasts, useStore } from "../lib/store";
+ import { BrandMark } from "../components/shell";
+ import { req } from "../components/common";
+ import { BRAND } from "../lib/brand";
+ 
+ type Mode = "sign-in" | "password" | "code" | "create" | "create-password";
+-type Busy = "passkey" | "password" | "sso" | "code" | "create" | null;
++type Busy = "passkey" | "password" | "code" | "create" | null;
+ 
+ type CredentialField = { value: string; onChange: (value: string) => void };
+ 
+@@ -36,19 +36,6 @@
+   );
+ }
+ 
+-/** Single sign-on comes back here with ?sso_error= when it fails. Show it once and tidy the address. */
+-function useSsoError() {
+-  useEffect(() => {
+-    const params = new URLSearchParams(window.location.search);
+-    const error = params.get("sso_error");
+-    if (!error) return;
+-    toasts.add({ title: "Couldn't sign in", description: error, timeout: 0 });
+-    params.delete("sso_error");
+-    const rest = params.toString();
+-    history.replaceState(history.state, "", window.location.pathname + (rest ? `?${rest}` : ""));
+-  }, []);
+-}
+-
+ export function SignInPage() {
+   const setupNeeded = useStore((s) => s.setupNeeded);
+   const [mode, setMode] = useState<Mode>(setupNeeded ? "create" : "sign-in");
+@@ -58,7 +45,6 @@
+   const [password, setPassword] = useState("");
+   const [confirm, setConfirm] = useState("");
+   const [code, setCode] = useState("");
+-  useSsoError();
+   const creating = mode === "create" || mode === "create-password";
+   document.title = creating ? `Create your account | ${BRAND}` : `Sign in | ${BRAND}`;
+ 
+@@ -69,7 +55,7 @@
+     setBusy(null);
+   };
+ 
+-  const signIn = (method: "passkey" | "password" | "sso") =>
++  const signIn = (method: "passkey" | "password") =>
+     go(method, async () => {
+       const result = await actions.signIn(method, email.trim(), method === "password" ? password : undefined);
+       if (result === "code") {
+@@ -174,9 +160,6 @@
+                 <Button type="button" icon={<PasswordIcon />} className="w-full justify-center" onClick={() => switchTo("password")}>
+                   Use password
+                 </Button>
+-                <Button type="button" icon={<IdentificationCardIcon />} loading={busy === "sso"} className="w-full justify-center" onClick={() => signIn("sso")}>
+-                  Single sign-on
+-                </Button>
+               </>
+             )}
+             {mode === "password" && (
+--- a/apps/dashboard/src/pages/terminal.tsx
++++ b/apps/dashboard/src/pages/terminal.tsx
+@@ -263,24 +265,6 @@
+     };
+   };
+ 
+-  // A return URL alone is never enough to start a terminal. Consume the provider proof first.
+-  useEffect(() => {
+-    const result = new URLSearchParams(location.search).get("reverify");
+-    if (!result) return;
+-    history.replaceState(history.state, "", location.pathname);
+-    const failed = () => toasts.add({ title: "Couldn't confirm your identity with single sign-on. Try again.", variant: "error", timeout: 6000 });
+-    if (result !== "sso") { failed(); return; }
+-    setPhase("opening");
+-    const mine = attempt.current;
+-    void call("POST", "/api/auth/reverify/sso/finish", { next: location.pathname }).then(() => {
+-      if (attempt.current === mine) void open();
+-    }, () => {
+-      if (attempt.current !== mine) return;
+-      setPhase("idle");
+-      failed();
+-    });
+-  }, []);
+-
+   /** Ends the terminal, or stops it opening: a ticket request still on its way is dropped and a socket still connecting closed. */
+   const end = () => {
+     const ws = socket.current;
+@@ -380,7 +364,7 @@
+           )
+         }
+       />
+-      <ConfirmIdentity methods={methods} description={`Verify your identity to open a terminal on ${name}.`} ssoNext={location.pathname}
++      <ConfirmIdentity methods={methods} description={`Verify your identity to open a terminal on ${name}.`}
+         cancel={() => setMethods(undefined)} retry={() => { setMethods(undefined); void open(); }} />
+       {problem && <Banner variant="error" title="Couldn't check this computer" description={problem} />}
+       {other && (
+--- a/apps/dashboard/tests/terminal-ui.mjs
++++ b/apps/dashboard/tests/terminal-ui.mjs
+@@ -220,12 +220,11 @@
+     delete d.sessions[hashToken(ownerToken)].verifiedAt;
+     d.totp = null;
+     d.password = null;
+-    d.sso = { issuer: "https://id.example.test", clientId: "remote", clientSecret: "fixture", subject: "owner" };
+   });
+   await mobile.getByRole("button", { name: "Open terminal" }).tap();
+   const confirm = mobile.getByRole("dialog", { name: "Confirm it's you" });
+   await confirm.getByRole("button", { name: "Continue with passkey" }).waitFor();
+-  await confirm.getByRole("button", { name: "Single sign-on" }).waitFor();
++  assert.equal(await confirm.getByRole("button", { name: "Single sign-on" }).count(), 0);
+   assert.equal(await confirm.getByLabel("Password").count(), 0);
+   await capture(mobile, "dashboard-terminal-confirm-mobile");
+   await confirm.getByRole("button", { name: "Cancel" }).tap();
+@@ -236,36 +235,6 @@
+   assert.ok(load().passkeys[0].lastUsedAt);
+   await mobile.getByRole("button", { name: "End terminal" }).tap();
+   await mobile.getByText("Ended by the owner.").waitFor();
+-  update(d => { delete d.sessions[hashToken(ownerToken)].verifiedAt; });
+-  // Exercise the cross-site return. The server gets only the Lax cookie until the page resumes.
+-  const issuer = "https://id.example.test";
+-  const originalFetch = globalThis.fetch;
+-  let nonce;
+-  globalThis.fetch = async url => {
+-    if (url === issuer + "/.well-known/openid-configuration")
+-      return Response.json({ issuer, authorization_endpoint: issuer + "/authorize", token_endpoint: issuer + "/token" });
+-    assert.equal(url, issuer + "/token");
+-    const now = Math.floor(Date.now() / 1000);
+-    const claims = { iss: issuer, aud: "remote", exp: now + 60, nonce, sub: "owner", auth_time: now };
+-    return Response.json({ id_token: "test." + Buffer.from(JSON.stringify(claims)).toString("base64url") + ".test" });
+-  };
+-  await mobile.route(issuer + "/authorize**", route => {
+-    const params = new URL(route.request().url()).searchParams;
+-    nonce = params.get("nonce");
+-    return route.fulfill({ contentType: "text/html", body: `<a href="${origin}/auth/oidc/callback?code=test&state=${params.get("state")}">Return</a>` });
+-  });
+-  try {
+-    await mobile.getByRole("button", { name: "Open terminal" }).tap();
+-    await confirm.getByRole("button", { name: "Single sign-on" }).tap();
+-    await mobile.getByRole("link", { name: "Return" }).tap();
+-    await mobile.getByRole("log", { name: `Terminal on ${name}` }).getByText("PS C:\\Users\\owner>").waitFor();
+-    assert.equal(mobile.url(), `${origin}/devices/${id}/terminal`);
+-    assert.ok(load().sessions[hashToken(ownerToken)].verifiedAt);
+-    await mobile.getByRole("button", { name: "End terminal" }).tap();
+-    await mobile.getByText("Ended by the owner.").waitFor();
+-  } finally {
+-    globalThis.fetch = originalFetch;
+-  }
+   assert.deepEqual(mobile.violations, []);
+   await mobile.close();
+ 
+--- a/docs/configuration.md
++++ b/docs/configuration.md
+@@ -29,8 +29,6 @@
+ **Optional email sign-in.** Configure the SMTP URL and sender to let members prove their address by emailed code. Without them, code requests return 503. Owners share a seven-day link with an optional address and PIN. Recipients can register with a password, and the owner approves access in Users.
+ 
+ Serve a built dashboard behind a reverse proxy with `REMOTE_ORIGIN` set to the public address. The proxy must keep `/api` on the same origin as the pages. If it adds its own content security policy, that policy must still allow `script-src 'self'`, `style-src 'self'` and `connect-src 'self'`.
+-
+-Single sign-on is configured in the dashboard under Account, Authentication. The provider needs the redirect URI `<REMOTE_ORIGIN>/auth/oidc/callback`. To link the owner on first sign-in, the provider must return the owner's email and `email_verified: true` in the ID token. Enter a new client secret when changing the issuer or client ID.
+ 
+ ## Host app
+ 
+--- a/docs/post-quantum.md
++++ b/docs/post-quantum.md
+@@ -34,7 +34,7 @@
+ 
+ `apps/dashboard/server/app.ts` uses `node:http.createServer`. The default listener is `127.0.0.1`. `REMOTE_ORIGIN` controls the public origin, not encryption. Keep plaintext on trusted loopback. A remote proxy forwarding HTTP across a network exposes the entire stream today. Put a TLS proxy beside Node or use a protected tunnel for that leg.
+ 
+-The local Node 26.14.0 build reported OpenSSL 3.5.9 and `tls.DEFAULT_ECDH_CURVE === "auto"`. [OpenSSL 3.5](https://docs.openssl.org/3.5/man3/SSL_CONF_cmd/) puts the hybrid group first by default. Node's outbound `fetch` calls in `oidc.ts` and `update.ts` can benefit when the peer and runtime policy permit. Check actual negotiation on each endpoint. If direct HTTPS becomes necessary later, use `node:https.createServer` with managed keys, certificates and [Node TLS options](https://nodejs.org/api/tls.html), retaining the upgrade handlers. Prefer the default group list. The local runtime accepted `ecdhCurve: "X25519MLKEM768:X25519:P-256"` in `tls.createSecureContext`. This only checks configuration parsing. Explicit lists can change the initial shares and fallback behavior.
++The local Node 26.14.0 build reported OpenSSL 3.5.9 and `tls.DEFAULT_ECDH_CURVE === "auto"`. [OpenSSL 3.5](https://docs.openssl.org/3.5/man3/SSL_CONF_cmd/) puts the hybrid group first by default. Node's outbound `fetch` calls in `update.ts` can benefit when the peer and runtime policy permit. Check actual negotiation on each endpoint. If direct HTTPS becomes necessary later, use `node:https.createServer` with managed keys, certificates and [Node TLS options](https://nodejs.org/api/tls.html), retaining the upgrade handlers. Prefer the default group list. The local runtime accepted `ecdhCurve: "X25519MLKEM768:X25519:P-256"` in `tls.createSecureContext`. This only checks configuration parsing. Explicit lists can change the initial shares and fallback behavior.
+ 
+ ### Windows host to dashboard and GitHub — migrate the Rust clients now
+ 
+@@ -56,7 +56,7 @@
+ 
+ ### Browser sessions and terminal grants — keep the formats now
+ 
+-`store.ts` creates 32-byte random session tokens and stores SHA-256 digests. `config.ts` and `http.ts` set `__Host-remote_session` with Secure, HttpOnly, Path=/, SameSite=Strict and a default 24-hour lifetime. The OIDC round trip uses Lax. `pending.ts` uses 24 random bytes for the ceremony handle. Terminal opening uses a 16-byte single-use ticket bound to session, device and host socket for ten seconds (`packages/shared/terminal.ts`).
++`store.ts` creates 32-byte random session tokens and stores SHA-256 digests. `config.ts` and `http.ts` set `__Host-remote_session` with Secure, HttpOnly, Path=/, SameSite=Strict and a default 24-hour lifetime. `pending.ts` uses 24 random bytes for the ceremony handle. Terminal opening uses a 16-byte single-use ticket bound to session, device and host socket for ten seconds (`packages/shared/terminal.ts`).
+ 
+ These are opaque capabilities. No JWT signing algorithm needs replacing. Expiry limits future replay but cannot erase recorded session contents. Preserve re-verification, revocation, origin checks and limits. Hybrid transport adds no cookie or ticket bytes.
+ 
+@@ -64,7 +64,7 @@
+ 
+ - `password.ts` uses NFKC, a random 16-byte salt and [scrypt](https://www.rfc-editor.org/rfc/rfc7914) with N=32768, r=8, p=1 and a 32-byte result. Memory is approximately 32 MiB per derivation. Offline guessing of weak passwords and disclosure in captured login traffic dominate. Retain scrypt and throttling. Benchmark higher work factors against memory and concurrent login limits before rehashing at login. Doubling N roughly doubles memory and work. ML-KEM and ML-DSA do not harden passwords.
+ - `totp.ts` uses a random 160-bit seed, HMAC-SHA-1, six digits and 30-second steps with adjacent-step tolerance and replay tracking. SHA-1 collision attacks do not directly recover an HMAC key. Short codes require online limits. Exposure of a provisioning QR code or stored seed permits future code generation. [RFC 6238](https://www.rfc-editor.org/rfc/rfc6238) allows SHA-256 and SHA-512. A new SHA-256 profile with a 32-byte seed is optional later, subject to authenticator testing and re-enrollment. It adds little CPU but cannot increase six-digit online guessing resistance.
+-- `store.ts` keeps the TOTP seed and OIDC client secret readable in the account JSON. Restrict file and backup access now. Plan secret-manager or OS-backed encryption with separate key custody and tested recovery. A captured backup is an immediate risk independent of quantum computing.
++- `store.ts` keeps the TOTP seed readable in the account JSON. Restrict file and backup access now. Plan secret-manager or OS-backed encryption with separate key custody and tested recovery. A captured backup is an immediate risk independent of quantum computing.
+ 
+ ### Passkeys and security keys — test now, defer enforcement
+ 
+@@ -73,12 +73,6 @@
+ An offer is insufficient evidence of a registered ML-DSA credential. [Chrome's WebAuthn guidance](https://developer.chrome.com/docs/modern-web-guidance/guides/security/passkey-registration) covers ML-DSA negotiation and missing browser SPKI conversions. Actual creation and use depend on browser, OS, authenticator or sync provider, and server verification. There is no basis for assuming either universal support or universal absence. A WebAuthn “hybrid” transport means cross-device authentication and says nothing about the signature.
+ 
+ Classical credentials face future assertion forgery given their public keys. ML-DSA-44 adds a 1,312-byte public key and 2,420-byte signature before wrapping, versus roughly 64 bytes each for P-256 coordinates and a raw signature. Test registration, login, re-verification, recovery and the 64 KiB body cap. Record only aggregate selected algorithm IDs from verified COSE keys. Keep classical compatibility until devices can enroll replacements. Existing credentials cannot be upgraded in place.
+-
+-### OIDC and SSO — verify transport now, provider migration later
+-
+-`oidc.ts` uses issuer discovery, authorization code flow, S256 PKCE with a 32-byte verifier, 24-byte state and nonce, and HTTPS except local development. The browser-to-provider connection and Node's discovery and token connections are independent. Remote validates claims including issuer, audience, expiry and nonce. It relies on authenticated direct token-endpoint TLS in place of local JWS signature verification, as permitted by [OIDC Core §3.1.3.7](https://openid.net/specs/openid-connect-core-1_0.html#IDTokenValidation). No particular provider signing algorithm is pinned here.
+-
+-Recorded traffic can expose credentials and provider secrets. Future certificate forgery threatens the back channel. Provider RSA or EC signature forgery matters where those signatures are trusted. Check actual provider endpoints, TLS groups, discovery metadata and rotation support. Keep PKCE. Consider independent JWS validation with a maintained OIDC library, issuer-bound JWKS and an explicit allowlist as defense in depth. ML-DSA enforcement depends on provider and library interoperability. Expect kilobytes more per signed token, key retrieval and caching. Do not accept a new algorithm solely because a token requests it.
+ 
+ ## Release integrity
+ 
+--- a/docs/security.md
++++ b/docs/security.md
+@@ -5,14 +5,14 @@
+ ## Dashboard server
+ 
+ - **Session required.** Every `/api` request outside the public sign-in routes needs a valid server-side session and gets 401 otherwise, whatever headers a proxy in front of it adds. Any identity provider or access gateway in front of the dashboard is an extra layer, not something the server trusts.
+-- **Cookies.** The session cookie is `__Host-remote_session`, Secure, HttpOnly and SameSite=Strict, valid for 24 hours by default. The passkey prompt cookie uses the same attributes. Only the single sign-on round trip uses SameSite=Lax.
++- **Cookies.** The session cookie is `__Host-remote_session`, Secure, HttpOnly and SameSite=Strict, valid for 24 hours by default. The passkey prompt cookie uses the same attributes.
+ - **Same origin.** POST and other state-changing requests must carry an `Origin` header equal to `REMOTE_ORIGIN` and, when present, `Sec-Fetch-Site: same-origin`. Request bodies are limited to 64 KiB and must be JSON.
+ - **Headers.** The server sets `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY` and a CSP with `script-src 'self'`, `style-src 'self'`, `connect-src 'self'`, `object-src 'none'` and `frame-ancestors 'none'`. The built page repeats the policy in a meta tag. There are no inline scripts or styles.
+ - **Listening address.** The server listens on `127.0.0.1` unless `REMOTE_HOST` says otherwise. Put a TLS-terminating proxy in front of it. `REMOTE_ORIGIN` must be https except on localhost.
+-- **Sign-in methods.** Passkeys and security keys use WebAuthn with user verification required. Passwords are at least 12 characters and hashed with scrypt. After 10 wrong passwords in 15 minutes, password sign-in pauses for the rest of that window, and a password change signs out other browsers. An authenticator app (TOTP, six digits) is asked for after the password when enabled, and codes cannot be reused. Wrong codes at sign-in are limited per network, not globally, so someone who has the password can't lock the owner out of code sign-in from elsewhere: after 10 wrong codes in 15 minutes from one IPv4 address or IPv6 /64, that network gets no new code step until the oldest falls out of the rolling window. Above that, at most 30 wrong codes per account and 100 in all in 15 minutes bound guessing from many networks; past those, code sign-in pauses everywhere. Passkeys are never limited by these. The limits are kept in memory and clear when the server restarts. Each refused code is in the security history. Single sign-on uses OpenID Connect authorization code flow with PKCE, state and nonce. Remote checks the verified email on first sign-in and the linked provider subject on later sign-ins. Credential changes and account recovery invalidate pending sign-ins.
+-- **Terminal verification.** A new terminal ticket requires the owner to have signed in or confirmed their identity in this session within the last five minutes. Older sessions without a verification time must confirm first. Use a passkey or security key, a password with an unused authenticator code when enabled, or a linked single sign-on account. Remote requests a new provider login (`prompt=login`, `max_age=0`) and checks that the provider's authentication time is current and from this request. An ordinary single sign-on sign-in counts as a fresh verification only when the provider's ID token reports an authentication time (`auth_time`) from that sign-in and within the last five minutes; a provider that signs the owner in from its own longer session leaves the new session unverified, so it must confirm before opening a terminal. Single-use proofs are bound to the original session. Confirmation leaves the session expiry and running terminals unchanged. Changes to the sign-in email or credentials also require recent verification so a stale session cannot add a new way in. Each method pauses after ten failures in 15 minutes. Password attempts share the sign-in limit, which counts wrong passwords whether or not an owner exists yet. Successes and failures appear in the security history.
+-- **Storage.** The server writes account data to one JSON file with mode `0600` on POSIX systems. On Windows, use filesystem permissions to restrict access to the file and its backups. Passwords and session tokens are hashed. The authenticator secret and the single sign-on client secret are stored in plain text.
+-- **Backups.** Before a schema migration the server copies `auth.json` to `auth.json.backup-<schema>-<time>`, created with mode `0600` on POSIX systems; on Windows it inherits the data folder's permissions, so keep that folder private to the account that runs the server. A backup holds every secret the file held at the time: the authenticator secret, the single sign-on client secret, the password hash and the hashes of sessions and device credentials. At each start the server keeps at most five backups and deletes any older than 30 days. After rotating a secret (a new password, authenticator, single sign-on secret, or after removing a device or signing out sessions because of a suspected compromise), delete the older `auth.json.backup-*` files by hand, so the old values and revoked access don't stay on disk. Restoring a backup also brings back anything revoked since it was made.
++- **Sign-in methods.** Passkeys and security keys use WebAuthn with user verification required. Passwords are at least 12 characters and hashed with scrypt. After 10 wrong passwords in 15 minutes, password sign-in pauses for the rest of that window, and a password change signs out other browsers. An authenticator app (TOTP, six digits) is asked for after the password when enabled, and codes cannot be reused. Wrong codes at sign-in are limited per network, not globally, so someone who has the password can't lock the owner out of code sign-in from elsewhere: after 10 wrong codes in 15 minutes from one IPv4 address or IPv6 /64, that network gets no new code step until the oldest falls out of the rolling window. Above that, at most 30 wrong codes per account and 100 in all in 15 minutes bound guessing from many networks; past those, code sign-in pauses everywhere. Passkeys are never limited by these. The limits are kept in memory and clear when the server restarts. Each refused code is in the security history. Credential changes and account recovery invalidate pending sign-ins.
++- **Terminal verification.** A new terminal ticket requires the owner to have signed in or confirmed their identity in this session within the last five minutes. Older sessions without a verification time must confirm first. Use a passkey or security key, or a password with an unused authenticator code when enabled. Confirmation leaves the session expiry and running terminals unchanged. Changes to the sign-in email or credentials also require recent verification so a stale session cannot add a new way in. Each method pauses after ten failures in 15 minutes. Password attempts share the sign-in limit, which counts wrong passwords whether or not an owner exists yet. Successes and failures appear in the security history.
++- **Storage.** The server writes account data to one JSON file with mode `0600` on POSIX systems. On Windows, use filesystem permissions to restrict access to the file and its backups. Passwords and session tokens are hashed. The authenticator secret is stored in plain text.
++- **Backups.** Before a schema migration the server copies `auth.json` to `auth.json.backup-<schema>-<time>`, created with mode `0600` on POSIX systems; on Windows it inherits the data folder's permissions, so keep that folder private to the account that runs the server. A backup holds every secret the file held at the time: the authenticator secret, the password hash and the hashes of sessions and device credentials. At each start the server keeps at most five backups and deletes any older than 30 days. After rotating a secret (a new password or authenticator, or after removing a device or signing out sessions because of a suspected compromise), delete the older `auth.json.backup-*` files by hand, so the old values and revoked access don't stay on disk. Restoring a backup also brings back anything revoked since it was made.
+ 
+ The server and reset command use a temporary lock beside the account file. If a crash leaves `auth.json.lock` behind, stop the dashboard and confirm the reset command has exited before removing the lock.
+ 
+--- a/README.md
++++ b/README.md
+@@ -47,7 +47,7 @@
+ 
+ **Sign-in and accounts**
+ 
+-- **Owner account** created on first run, signed in with a **passkey**, a **password**, an **authenticator app** or **OpenID Connect** single sign-on. Locked out? A one-command [account recovery](docs/security.md#account-recovery) exists.
++- **Owner account** created on first run, signed in with a **passkey**, a **password**, or an **authenticator app**. Locked out? A one-command [account recovery](docs/security.md#account-recovery) exists.
+ - **Invitations bound to an email address.** The invited person signs in with an emailed one-time code for that verified address, the owner approves the claimed account, and access can expire after a set number of hours. **There are no guest links** and no access without an account.
+ - **Browser sessions** list every browser a person is signed in on, and each can be signed out.
+ 
