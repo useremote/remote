@@ -1,0 +1,703 @@
+--- a/apps/desktop/src/privacy_overlay.rs
++++ /dev/null
+@@ -1,217 +0,0 @@
+-﻿use std::sync::OnceLock;
+-
+-const UNSUPPORTED: &str = "Privacy mode needs Windows 10 version 2004 or newer.";
+-const AFFINITY: &str = "Windows could not exclude the privacy overlay from capture.";
+-static SUPPORT: OnceLock<Result<(), &'static str>> = OnceLock::new();
+-
+-pub(crate) fn unavailable() -> Option<&'static str> {
+-    SUPPORT.get().copied().unwrap_or(Err(UNSUPPORTED)).err()
+-}
+-
+-/// Probe on the app's window thread. The 1×1 test window is never shown.
+-pub(crate) fn initialize() {
+-    SUPPORT.get_or_init(|| {
+-        #[cfg(windows)]
+-        if crate::platform::windows_build() >= 19041 {
+-            return win::Window::new().map(drop);
+-        }
+-        Err(UNSUPPORTED)
+-    });
+-}
+-
+-#[derive(Default)]
+-pub(crate) struct Overlay {
+-    active: bool,
+-}
+-
+-impl Overlay {
+-    pub(crate) fn active(&self) -> bool { self.active }
+-
+-    pub(crate) async fn set(&mut self, active: bool) -> Result<(), String> {
+-        if !active && !self.active { return Ok(()); }
+-        if active {
+-            if let Some(reason) = unavailable() { return Err(reason.into()); }
+-        }
+-        let app = crate::APP.get().ok_or("The host window is unavailable.")?;
+-        // Arm cleanup before scheduling a window-thread operation that may outlive this future.
+-        self.active = true;
+-        let result = crate::tray::on_window_thread(app, move || {
+-            apply(active).map_err(|reason| std::io::Error::other(reason).into())
+-        }).await;
+-        if result.is_ok() {
+-            self.active = active;
+-            return Ok(());
+-        }
+-        let error = result.unwrap_err().to_string();
+-        self.clear();
+-        Err(error)
+-    }
+-
+-    pub(crate) fn clear(&mut self) {
+-        if std::mem::take(&mut self.active) {
+-            if let Some(app) = crate::APP.get() {
+-                let _ = app.run_on_main_thread(|| { let _ = apply(false); });
+-            }
+-        }
+-    }
+-}
+-
+-impl Drop for Overlay {
+-    fn drop(&mut self) { self.clear(); }
+-}
+-
+-fn apply(active: bool) -> Result<(), &'static str> {
+-    #[cfg(windows)]
+-    return win::apply(active);
+-    #[cfg(not(windows))]
+-    if active { Err(UNSUPPORTED) } else { Ok(()) }
+-}
+-
+-#[cfg(windows)]
+-mod win {
+-    use super::AFFINITY;
+-    use std::{cell::RefCell, ptr::{null, null_mut}, sync::OnceLock};
+-    use windows_sys::{
+-        Win32::{
+-            Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+-            Graphics::Gdi::{BeginPaint, DrawTextW, EndPaint, GetStockObject, SelectObject,
+-                SetBkMode, SetTextColor, BLACK_BRUSH, DEFAULT_GUI_FONT, DT_CENTER, DT_SINGLELINE,
+-                DT_VCENTER, PAINTSTRUCT, TRANSPARENT},
+-            UI::WindowsAndMessaging::*,
+-        },
+-        core::w,
+-    };
+-
+-    struct Covers {
+-        bounds: Vec<(i32, i32, i32, i32)>,
+-        windows: Vec<Window>,
+-    }
+-
+-    thread_local! { static COVERS: RefCell<Option<Covers>> = const { RefCell::new(None) }; }
+-
+-    pub(super) fn apply(active: bool) -> Result<(), &'static str> {
+-        COVERS.with_borrow_mut(|current| {
+-            if !active {
+-                *current = None;
+-                return Ok(());
+-            }
+-            let bounds = crate::virtual_display::physical_screens().iter()
+-                .map(|screen| (screen.x, screen.y, screen.width as i32, screen.height as i32))
+-                .collect::<Vec<_>>();
+-            if let Some(set) = current.as_ref().filter(|set| set.bounds == bounds) {
+-                if set.windows.iter().all(Window::raise) { return Ok(()); }
+-            }
+-            let result = (|| {
+-                if bounds.is_empty() { return Err("Windows found no active physical displays."); }
+-                // Build and verify all windows while hidden. On failure every partially built cover is destroyed.
+-                let windows = bounds.iter().map(|_| Window::new()).collect::<Result<Vec<_>, _>>()?;
+-                for (window, &rect) in windows.iter().zip(&bounds) {
+-                    window.show(rect)?;
+-                }
+-                Ok(Covers { bounds, windows })
+-            })();
+-            match result {
+-                Ok(covers) => { *current = Some(covers); Ok(()) }
+-                Err(reason) => { *current = None; Err(reason) }
+-            }
+-        })
+-    }
+-
+-    const CLASS: *const u16 = w!("RemotePrivacyOverlay");
+-
+-    pub(super) struct Window(HWND);
+-
+-    impl Window {
+-        pub(super) fn new() -> Result<Self, &'static str> {
+-            static REGISTERED: OnceLock<bool> = OnceLock::new();
+-            // SAFETY: our window procedure and class-name storage live for the entire process.
+-            unsafe {
+-                if !*REGISTERED.get_or_init(|| {
+-                    RegisterClassW(&WNDCLASSW {
+-                        lpfnWndProc: Some(window_proc),
+-                        hbrBackground: GetStockObject(BLACK_BRUSH).cast(),
+-                        lpszClassName: CLASS,
+-                        ..Default::default()
+-                    }) != 0
+-                }) { return Err("Windows could not register the privacy overlay."); }
+-                let hwnd = CreateWindowExW(
+-                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+-                    CLASS, w!("Remote session in progress"), WS_POPUP,
+-                    0, 0, 1, 1, null_mut(), null_mut(), null_mut(), null(),
+-                );
+-                if hwnd.is_null() { return Err("Windows could not create the privacy overlay."); }
+-                let window = Self(hwnd);
+-                let mut affinity = 0;
+-                if SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) == 0
+-                    || SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) == 0
+-                    || GetWindowDisplayAffinity(hwnd, &mut affinity) == 0
+-                    || affinity != WDA_EXCLUDEFROMCAPTURE {
+-                    return Err(AFFINITY);
+-                }
+-                Ok(window)
+-            }
+-        }
+-
+-        fn raise(&self) -> bool {
+-            // SAFETY: the same thread owns all overlay windows and reasserts their topmost position.
+-            (unsafe { SetWindowPos(self.0, HWND_TOPMOST, 0, 0, 0, 0,
+-                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE) }) != 0
+-        }
+-
+-        fn show(&self, (x, y, width, height): (i32, i32, i32, i32)) -> Result<(), &'static str> {
+-            // SAFETY: this HWND is owned by the current window thread.
+-            if unsafe { SetWindowPos(self.0, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW) } == 0 {
+-                return Err("Windows could not show the privacy overlay.");
+-            }
+-            Ok(())
+-        }
+-    }
+-
+-    impl Drop for Window {
+-        fn drop(&mut self) {
+-            // SAFETY: all windows are created and destroyed on their owning thread.
+-            unsafe { DestroyWindow(self.0); }
+-        }
+-    }
+-
+-    unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+-        match message {
+-            WM_NCHITTEST => HTTRANSPARENT as LRESULT,
+-            WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+-            WM_PAINT => {
+-                let mut paint = PAINTSTRUCT::default();
+-                let mut rect = RECT::default();
+-                // SAFETY: painting is confined to this window and the DC is released by EndPaint.
+-                unsafe {
+-                    let dc = BeginPaint(hwnd, &mut paint);
+-                    if !dc.is_null() && GetClientRect(hwnd, &mut rect) != 0 {
+-                        let font = SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
+-                        SetBkMode(dc, TRANSPARENT as i32);
+-                        SetTextColor(dc, 0x00ffffff);
+-                        DrawTextW(dc, w!("Remote session in progress"), -1, &mut rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+-                        SelectObject(dc, font);
+-                    }
+-                    EndPaint(hwnd, &paint);
+-                }
+-                0
+-            }
+-            _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+-        }
+-    }
+-
+-    #[test]
+-    fn sets_capture_exclusion_and_destroys_hidden_window() {
+-        if crate::platform::windows_build() < 19041 { return; }
+-        let window = Window::new().expect("capture exclusion on a hidden layered window");
+-        let hwnd = window.0;
+-        unsafe {
+-            assert_eq!(IsWindowVisible(hwnd), 0);
+-            let styles = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+-            let expected = WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT;
+-            assert_eq!(styles & expected, expected);
+-        }
+-        drop(window);
+-        assert_eq!(unsafe { IsWindow(hwnd) }, 0);
+-    }
+-}
+-
+--- a/apps/desktop/src/main.rs
++++ b/apps/desktop/src/main.rs
+@@ -10,7 +10,6 @@
+ mod lock_events;
+ mod platform;
+ mod policy;
+-mod privacy_overlay;
+ mod power;
+ mod revocations;
+ mod settings;
+@@ -1386,7 +1385,6 @@
+         }).build())
+         .setup(move |app| {
+             let _ = APP.set(app.handle().clone());
+-            privacy_overlay::initialize();
+             let dir = app.path().app_config_dir().ok();
+             #[cfg(debug_assertions)]
+             let dir = std::env::var_os("REMOTE_TEST_DIR").map(PathBuf::from).or(dir);
+--- a/apps/desktop/src/virtual_display.rs
++++ b/apps/desktop/src/virtual_display.rs
+@@ -388,11 +388,6 @@
+ static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
+ pub fn record_error(error: Option<String>) {
+     *LAST_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = error;
+-}
+-
+-#[cfg(windows)]
+-pub(crate) fn physical_screens() -> Vec<Screen> {
+-    system().screens().into_iter().filter(|screen| !screen.virtualized).collect()
+ }
+ 
+ pub fn report(monitors: &[crate::platform::Monitor]) -> Value {
+--- a/apps/desktop/src/bridge.rs
++++ b/apps/desktop/src/bridge.rs
+@@ -652,10 +652,6 @@
+     // This app and its engine take `tune` (bridge.rs tune_line): bitrate, frame rate and picture size change on a
+     // running stream. Dashboards use it, instead of reconnecting, to adapt to the connection and to a hidden tab.
+     report["liveTune"] = json!(true);
+-    report["privacy"] = match crate::privacy_overlay::unavailable() {
+-        Some(reason) => json!(reason),
+-        None => json!(true),
+-    };
+     // Power actions this computer allows now (power.rs). Empty unless opted in here and outside the lock.
+     report["power"] = json!(crate::power::advertised());
+     // Whether the owner may open a terminal now (terminal.rs). False unless allowed here and outside the lock.
+@@ -839,10 +835,6 @@
+     // Outbound frames and health reports must never reset the inbound watchdog.
+     let mut deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+     let mut privacy = crate::tray::Privacy::default();
+-    let mut overlay = crate::privacy_overlay::Overlay::default();
+-    let mut overlay_refresh = tokio::time::interval(Duration::from_secs(1));
+-    overlay_refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+-    let mut owner_session = false;
+     let mut process: Option<Engine> = None;
+     let mut options = String::new();
+     let mut recovering = None::<Instant>;
+@@ -863,8 +855,6 @@
+         if process.is_none() {
+             recovering = None;
+             privacy = Default::default();
+-            overlay = Default::default();
+-            owner_session = false;
+         }
+         transfers.sync(process.as_ref().map(|p| p.id.as_str()));
+         let reply = tokio::select! {
+@@ -875,7 +865,6 @@
+                 // dashboard hears it.
+                 let reason = if crate::settings::locked() { crate::terminal::Reason::Locked } else { crate::terminal::Reason::Disconnected };
+                 terminals.end(reason, None);
+-                overlay.clear();
+                 if let Some(p) = process.take() {
+                     let ended = Message::text(format!("ended {}", p.id));
+                     drop(p);
+@@ -929,11 +918,6 @@
+                 }
+             }
+             _ = heartbeat.tick(), if validated => health(enabled, state),
+-            _ = overlay_refresh.tick(), if overlay.active() => {
+-                let Some(p) = process.as_ref() else { continue; };
+-                let Err(reason) = overlay.set(true).await else { continue; };
+-                Message::text(json!({"op":"privacy", "id":p.id, "active":false, "reason":reason}).to_string())
+-            },
+             _ = async { tokio::time::sleep_until(pending_power.as_ref().unwrap().ready).await },
+                 if pending_power.is_some() => {
+                 let request = pending_power.take().unwrap();
+@@ -958,13 +942,6 @@
+             },
+             Some((id, frame)) = frames.recv() => {
+                 if process.as_ref().is_none_or(|p| !Arc::ptr_eq(&p.generation, &id)) { continue; }
+-                if frame.is_none() && overlay.active() {
+-                    overlay.clear();
+-                    let cleared = Message::text(json!({"op":"privacy", "id":&*id, "active":false}).to_string());
+-                    if !matches!(timeout(Duration::from_secs(5), socket.send(cleared)).await, Ok(Ok(()))) {
+-                        return Ended::Dropped("Dashboard disconnected.");
+-                    }
+-                }
+                 if let Some(bytes) = frame { Message::binary(bytes) }
+                 else if recovering.is_some_and(|at| at.elapsed() < Duration::from_secs(20)) &&
+                     !*hold.borrow() && !crate::settings::locked() {
+@@ -1030,7 +1007,6 @@
+                                     Message::text(format!("ended {id}"))
+                                 } else {
+                                     // The dashboard's grant, narrowed by this computer. Anything it can't read counts as refused.
+-                                    owner_session = data["ownerSession"] == true;
+                                     granted_access = data["access"].as_str().unwrap_or_default().to_owned();
+                                     allowed = Permissions::granted(&granted_access, &data["permissions"]).and(local);
+                                     let access = allowed.engine_access();
+@@ -1054,12 +1030,6 @@
+                                     }
+                                     Message::text(format!("ended {id}"))
+                                 }
+-                            }
+-                            Some("privacy") if validated && owner_session && enabled && !*hold.borrow() && !crate::settings::locked() => {
+-                                if process.as_ref().is_none_or(|p| p.id != id) { continue; }
+-                                let Some(active) = data["active"].as_bool() else { continue; };
+-                                let reason = overlay.set(active).await.err();
+-                                Message::text(json!({"op":"privacy", "id":id, "active":overlay.active(), "reason":reason}).to_string())
+                             }
+                             Some("stop") => {
+                                 if process.as_ref().is_some_and(|p| p.id == id) {
+--- a/apps/dashboard/server/devices.ts
++++ b/apps/dashboard/server/devices.ts
+@@ -51,7 +51,7 @@
+ /** `codecs` is what the host's engine encodes, from hosts that report it. `nativeTouch` is true only from hosts whose
+  * app and engine take native touch lines; an older host drops them, so its viewers keep mouse emulation. */
+ type LocalAllow = Pick<Capabilities, "input" | "elevated" | "displays" | "audio">;
+-type Health = { liveAccess?: boolean; localAllow?: LocalAllow; enabled: boolean; uptime: number; engineUptime?: number; appUptime?: number; cpu?: number; memory?: number; monitors: { id: number; name: string; hdr?: boolean; primary?: boolean }[]; codecs?: EncoderReport; nativeTouch?: boolean; /** The host takes `tune` lines: bitrate, frame rate and picture size on a running stream. */ liveTune?: boolean; privacy?: true | string;
++type Health = { liveAccess?: boolean; localAllow?: LocalAllow; enabled: boolean; uptime: number; engineUptime?: number; appUptime?: number; cpu?: number; memory?: number; monitors: { id: number; name: string; hdr?: boolean; primary?: boolean }[]; codecs?: EncoderReport; nativeTouch?: boolean; /** The host takes `tune` lines: bitrate, frame rate and picture size on a running stream. */ liveTune?: boolean;
+   /** The virtual display the owner may switch, from hosts that offer it (apps/desktop/src/virtual_display.rs). */
+   virtualDisplay?: VirtualDisplay };
+ import type { Screen as DisplayRow } from "@remote/shared/displays";
+@@ -123,7 +123,6 @@
+     hardware: { processor: label(h.hardware?.processor, 160), graphics: label(h.hardware?.graphics, 512),
+       ramMiB: seconds(h.hardware?.ramMiB), engine: label(h.hardware?.engine, 40)?.match(/^[a-f0-9]{40}$/i)?.[0] },
+     os: label(h.os, 100), version: label(h.version, 32), codecs: readEncoders((h as { codecs?: unknown }).codecs),
+-    privacy: h.privacy === true ? true : label(h.privacy, 160),
+     liveAccess: h.liveAccess === true,
+     nativeTouch: (h as { nativeTouch?: unknown }).nativeTouch === true,
+     liveTune: (h as { liveTune?: unknown }).liveTune === true,
+@@ -627,15 +626,6 @@
+     if (message.startsWith("{")) {
+       try {
+         const reply = JSON.parse(message);
+-        if (reply?.op === "privacy") {
+-          const v = host.viewer;
+-          if (v && !v.pending && v.person === v.owner && reply.id === v.id && typeof reply.active === "boolean"
+-              && v.socket.readyState === WebSocket.OPEN) {
+-            const reason = typeof reply.reason === "string" ? reply.reason.slice(0, 240) : undefined;
+-            v.socket.send(JSON.stringify({ privacyActive: reply.active, privacyReason: reason }));
+-          }
+-          return;
+-        }
+         if (reply?.op === "stream-refused") {
+           if (host.viewer && reply.id === host.viewer.id) stop(host, Close.ended, "Settings are open on this computer");
+           return;
+@@ -758,10 +748,6 @@
+         viewer.tune = tune;
+         return applyTune(host, viewer);
+       }
+-      if (line === "privacy on" || line === "privacy off") {
+-        if (viewer.person !== viewer.owner || host.health?.privacy !== true) return;
+-        return host.socket.send(JSON.stringify({ op: "privacy", id, active: line === "privacy on" }));
+-      }
+       if (line === "stats") {
+         // The stats overlay polls the engine (engine README, "Stream statistics"). Owner only, at most about once a
+         // second, and not activity. Hosts and engines that don't answer simply leave the overlay's host rows empty.
+@@ -830,7 +816,7 @@
+   activity(viewer.owner, viewer.user, "Session", viewer.access === "full" ? "Session started" : `Session started with ${viewer.access} access`, viewer.device, viewer.deviceId, viewer.ip);
+   // `nativeTouch` tells the page whether fingers may go as native touch; otherwise they drive the mouse.
+   viewer.socket.send(JSON.stringify({ codec, sessionId: viewer.id, access: viewer.access, displayId, permissions: viewer.caps, nativeTouch: host.health?.nativeTouch === true, liveTune: host.health?.liveTune === true }));
+-  host.socket.send(JSON.stringify({ op: "start", id: viewer.id, access: viewer.engine, options, viewer: viewer.user, permissions: viewer.caps, ownerSession: viewer.person === viewer.owner }));
++  host.socket.send(JSON.stringify({ op: "start", id: viewer.id, access: viewer.engine, options, viewer: viewer.user, permissions: viewer.caps }));
+   openRelay(viewer, { id: viewer.id, viewer: viewer.socket, host: host.socket,
+     allowed: () => host.viewer === viewer && !viewer.pending && Date.now() < viewer.until ? viewer.caps : undefined,
+     log: text => activity(viewer.owner, viewer.user, "Session", text, viewer.device, viewer.deviceId, viewer.ip) });
+--- a/apps/dashboard/src/pages/session.tsx
++++ b/apps/dashboard/src/pages/session.tsx
+@@ -13,7 +13,6 @@
+   ArrowsOutIcon,
+   DotsThreeVerticalIcon,
+   GearSixIcon,
+-  EyeSlashIcon,
+   HeartbeatIcon,
+   KeyboardIcon,
+   MouseSimpleIcon,
+@@ -25,9 +24,8 @@
+ } from "@phosphor-icons/react";
+ import type { Access, Health, SessionSettings } from "../lib/types";
+ import { defaultConnectAccess } from "../lib/access";
+-import { isOwnerAccount } from "../lib/owner";
+ import { ArrangeDisplays, MonitorPicker } from "../components/monitor-picker";
+-import { applyViewerSettings, hasPendingStreamSettings, restartStream, setPrivacyMode, type ViewerStats } from "../lib/stream";
++import { applyViewerSettings, hasPendingStreamSettings, restartStream, type ViewerStats } from "../lib/stream";
+ import { backend } from "../lib/backend";
+ import { Redirect, navigate } from "../lib/router";
+ import { actions, deviceById, differsFromDefaults, getState, setState, toasts, useStore } from "../lib/store";
+@@ -164,7 +162,6 @@
+   const device = useStore((s) => s.devices.find((d) => d.id === id));
+   const settings = useStore((s) => s.sessionSettings[id] ?? s.sessionDefaults);
+   const stats = useStore((s) => s.streamStats[id]) as ViewerStats | undefined;
+-  const ownerSession = useStore(s => isOwnerAccount(s.me));
+   const connected = stats?.phase === "Connected";
+   const access = stats?.access;
+   const canInput = connected && stats.permissions?.input === true;
+@@ -328,10 +325,6 @@
+     navigate(`/devices/${device.id}`);
+   };
+   const statsOpen = settings.show_performance_stats;
+-  const privacyReason = stats?.privacyReason ?? (!connected ? "Connect to use privacy mode."
+-    : device.health?.privacy === true ? undefined : device.health?.privacy ?? "This host does not report support for capture exclusion.");
+-  const privacyActive = stats?.privacyActive === true;
+-  const togglePrivacy = () => setPrivacyMode(id, !privacyActive);
+ 
+   return (
+     <div ref={rootRef} className="flex h-svh flex-col bg-kumo-canvas">
+@@ -385,9 +378,6 @@
+               <DropdownMenu.Item disabled={!stats?.audioAvailable} icon={playAudio ? <SpeakerSlashIcon /> : <SpeakerHighIcon />} onClick={() => setPlayAudio(!playAudio)}>
+                 {playAudio ? "Mute audio" : "Play audio"}
+               </DropdownMenu.Item>
+-              {ownerSession && <DropdownMenu.Item icon={<EyeSlashIcon />} disabled={!!privacyReason} selected={privacyActive} onClick={togglePrivacy}>
+-                {privacyReason ? `Privacy mode. ${privacyReason}` : "Privacy mode"}
+-              </DropdownMenu.Item>}
+               <DropdownMenu.Item icon={<HeartbeatIcon />} selected={statsOpen} onClick={() => actions.setSessionSetting(device.id, "show_performance_stats", !statsOpen)}>
+                 Statistics
+               </DropdownMenu.Item>
+@@ -412,8 +402,6 @@
+               icon={playAudio ? <SpeakerHighIcon /> : <SpeakerSlashIcon />}
+               onClick={() => setPlayAudio(!playAudio)}
+             />
+-            {ownerSession && <ToolButton label="Privacy mode" icon={<EyeSlashIcon />} disabled={!!privacyReason}
+-              reason={privacyReason} pressed={privacyActive} onClick={togglePrivacy} />}
+             <ToolButton label="Statistics" icon={<HeartbeatIcon />} pressed={statsOpen} onClick={() => actions.setSessionSetting(device.id, "show_performance_stats", !statsOpen)} />
+             {fullscreen ? (
+               <ToolButton label="Exit full screen" icon={<ArrowsInIcon />} onClick={exitFullscreen} />
+--- a/apps/dashboard/src/lib/types.ts
++++ b/apps/dashboard/src/lib/types.ts
+@@ -16,7 +16,6 @@
+   memory?: number;
+   /** What the engine encodes (owner only). `gpus` lists the GPUs that encode, from engines that report them. */
+   codecs?: import("@remote/engine-client").EncoderReport;
+-  privacy?: true | string;
+   /** The host changes a running stream's bitrate, frame rate and picture size, so the viewer adapts without reconnecting. */
+   liveTune?: boolean;
+   /** The host's virtual display, when the owner may switch it (owner only). Modes are `WIDTHxHEIGHT@HZ`. */
+--- a/apps/dashboard/src/lib/stream.ts
++++ b/apps/dashboard/src/lib/stream.ts
+@@ -25,8 +25,6 @@
+ 
+ export interface ViewerStats extends StreamStats {
+   phase: ViewerPhase;
+-  privacyActive?: boolean;
+-  privacyReason?: string;
+   colorFormat?: "hdr" | "444" | "sdr";
+   sessionId?: string;
+   displayId?: number;
+@@ -232,10 +230,6 @@
+ }
+ 
+ /** Reconnect with the saved settings, keeping the picture on screen until the new stream starts. */
+-export function setPrivacyMode(id: string, active: boolean) {
+-  players.get(id)?.send(active ? "privacy on" : "privacy off");
+-}
+-
+ export function restartStream(id: string) {
+   players.get(id)?.onRestart?.("settings");
+ }
+@@ -459,7 +453,6 @@
+     let codec = "";
+     let profile: ColorProfile | undefined;
+     let colorFormat: ViewerStats["colorFormat"] = "sdr";
+-    let privacyActive = false, privacyReason: string | undefined;
+     let awaitingKeyframe = true, decoderConfigured = false;
+     let decodedWidth = 0, decodedHeight = 0, startupMs: number | undefined, hardwareDecode: boolean | undefined;
+     let telemetry: TelemetrySample | undefined;
+@@ -492,7 +485,7 @@
+       const s = sessionSettingsFor(id);
+       const t = telemetry;
+       return {
+-        phase: "Connected", connection: "WebSocket", codec: codecNames[codec] ?? codec, decoder: "WebCodecs", colorFormat, privacyActive, privacyReason,
++        phase: "Connected", connection: "WebSocket", codec: codecNames[codec] ?? codec, decoder: "WebCodecs", colorFormat,
+         resolution: decodedWidth ? `${decodedWidth} x ${decodedHeight}` : undefined,
+         fps: t?.shownFps, bitrate: t ? (t.receivedKbps / 1000).toFixed(2) + " Mbps" : undefined,
+         droppedFrames: t ? String(t.droppedTotal) : undefined, latencyMs: t?.rttMs,
+@@ -806,10 +799,6 @@
+         }
+         if (Number.isInteger(intro.displayId)) displayId = intro.displayId;
+         if (codec) {
+-          if (typeof intro.privacyActive === "boolean") {
+-            privacyActive = intro.privacyActive;
+-            privacyReason = typeof intro.privacyReason === "string" ? intro.privacyReason : undefined;
+-          }
+           if ((intro.colorFormat === "sdr" || intro.colorFormat === "hdr" || intro.colorFormat === "444")
+               && intro.colorFormat !== colorFormat) configureDecoder(intro.colorFormat);
+           if (typeof intro.throttled === "boolean") throttled = intro.throttled;
+--- a/apps/dashboard/tests/viewer.mjs
++++ b/apps/dashboard/tests/viewer.mjs
+@@ -106,12 +106,12 @@
+   const sent = () => page.evaluate(() => ws.sent.filter(x => x !== "ping"));
+   const sockets = () => page.evaluate(() => sockets.length);
+ 
+-  async function checkPrivacyAndColor() {
++  async function checkColor() {
+     // A linked host describes the actual profile before the first encoded keyframe.
+     await page.evaluate(() => {
+       localStorage.removeItem("remote.codec_failed");
+       setState({ me: { id: "owner", name: "Owner", initials: "O", username: "owner", role: "Owner", primaryOwner: true },
+-        devices: [{ ...getDevice(), health: { enabled: true, privacy: true } }] });
++        devices: [{ ...getDevice(), health: { enabled: true } }] });
+     });
+     const advanced = await sockets();
+     await page.evaluate(() => mount("full"));
+@@ -126,28 +126,6 @@
+     assert.match(await page.evaluate(() => activeCodec), /^hev1[.]2[.]/);
+     await page.evaluate(() => { ws.receive({ colorFormat: "444" }); ws.frame(); });
+     assert.match(await page.evaluate(() => activeCodec), /^hev1[.]4[.]/);
+-    const privacy = page.getByRole("button", { name: "Privacy mode" });
+-    await privacy.press("Enter");
+-    assert.ok((await sent()).includes("privacy on"));
+-    await page.evaluate(() => ws.receive({ privacyActive: true }));
+-    assert.equal(await privacy.getAttribute("aria-pressed"), "true");
+-    const wideViewport = page.viewportSize();
+-    await page.setViewportSize({ width: 390, height: 780 });
+-    await page.getByRole("button", { name: "Session tools" }).tap();
+-    if (process.env.VIEWER_CAPTURE) await page.screenshot({path: resolve(process.env.VIEWER_CAPTURE, "viewer-privacy-mobile.png")});
+-    await page.getByText("Privacy mode", { exact: true }).tap();
+-    assert.ok((await sent()).includes("privacy off"));
+-    await page.evaluate(() => {
+-      ws.receive({ privacyActive: false, privacyReason: "Capture exclusion is unavailable." });
+-    });
+-    await page.getByRole("button", { name: "Session tools" }).tap();
+-    await page.getByText("Privacy mode. Capture exclusion is unavailable.", { exact: true }).waitFor();
+-    await page.keyboard.press("Escape");
+-    await page.setViewportSize(wideViewport);
+-    assert.equal(await privacy.getAttribute("aria-description"), "Capture exclusion is unavailable.");
+-    assert.ok(await privacy.isDisabled());
+-    assert.equal(await privacy.locator("..").getAttribute("title"), "Capture exclusion is unavailable.");
+-    if (process.env.VIEWER_CAPTURE) await page.screenshot({path: resolve(process.env.VIEWER_CAPTURE, "viewer-privacy.png")});
+     await page.evaluate(() => failDecoder());
+     await page.waitForFunction(n => sockets.length === n + 2, advanced);
+     assert.equal(await page.evaluate(() => ws.hello.decoders.hevc444), undefined);
+@@ -157,10 +135,10 @@
+     await page.evaluate(() => unmount());
+   }
+ 
+-  if (process.argv.includes("--privacy-color")) {
+-    await checkPrivacyAndColor();
++  if (process.argv.includes("--color")) {
++    await checkColor();
+     assert.deepEqual(errors, []);
+-    console.log("Viewer privacy and color checks passed");
++    console.log("Viewer color checks passed");
+     break viewerChecks;
+   }
+ 
+@@ -714,7 +692,7 @@
+     await page.evaluate(() => unmount());
+   }
+ 
+-  await checkPrivacyAndColor();
++  await checkColor();
+   assert.deepEqual(errors, []);
+   console.log("Viewer checks passed");
+ } finally {
+--- a/apps/dashboard/server/session-privacy.test.ts
++++ /dev/null
+@@ -1,106 +0,0 @@
+-﻿import assert from "node:assert/strict";
+-import { once } from "node:events";
+-import { mkdtempSync, rmSync } from "node:fs";
+-import { tmpdir } from "node:os";
+-import { join } from "node:path";
+-import { test } from "node:test";
+-import { WebSocket } from "ws";
+-import { streamConfig } from "@remote/engine-client";
+-
+-test("color negotiation only requests a profile both sides support", () => {
+-  const host = {
+-    codecs: ["hevc", "h264"], hdrCodecs: ["hevc"], yuv444: ["hevc"], hardware: true, hdr: true,
+-    gpus: [{ name: "Second GPU", number: 1, codecs: ["hevc", "h264"], hdrCodecs: [], yuv444: [] }],
+-  } as const;
+-  const configuration = (device: Record<string, unknown>, viewer: Record<string, "hardware" | "software">, displayHdr: boolean) => {
+-    const { config } = streamConfig({}, device, {}, "view", { host: {
+-      ...host, codecs: [...host.codecs], hdrCodecs: [...host.hdrCodecs], yuv444: [...host.yuv444],
+-      gpus: host.gpus.map(g => ({ ...g, codecs: [...g.codecs], hdrCodecs: [], yuv444: [] })),
+-    }, viewer, displayHdr });
+-    return config.split(" ").slice(7, 10);
+-  };
+-  const both = { hevcHdr: "hardware", hevc444: "hardware", hevc: "hardware" } as const;
+-  assert.deepEqual(configuration({}, both, true), ["hevc", "1", "1"]);
+-  assert.deepEqual(configuration({}, { hevc444: "hardware" }, false), ["hevc", "0", "1"]);
+-  assert.deepEqual(configuration({}, { hevc: "hardware" }, true), ["hevc", "0", "0"]);
+-  assert.deepEqual(configuration({ hdr_enabled: false, chroma_444_enabled: false }, both, true), ["hevc", "0", "0"]);
+-  assert.deepEqual(configuration({ encoder_gpu: "1:Second GPU" }, both, true), ["hevc", "0", "0"]);
+-});
+-
+-test("only the Owner can request privacy mode and the relay forwards the actual color format", async () => {
+-  const path = mkdtempSync(join(tmpdir(), "remote-session-privacy-"));
+-  const origin = "http://localhost:5173";
+-  Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_AUTH_FILE: join(path, "auth.json") });
+-  const { createApp } = await import("./app.ts");
+-  const { hashToken, update } = await import("./store.ts");
+-  const owner = "o".repeat(43), admin = "a".repeat(43), credential = "c".repeat(43), device = "d".repeat(32);
+-  const server = createApp().listen(0, "127.0.0.1");
+-  const sockets: WebSocket[] = [];
+-  try {
+-    await once(server, "listening");
+-    const addr = server.address();
+-    assert.ok(addr && typeof addr === "object");
+-    const ws = "ws://127.0.0.1:" + addr.port;
+-    const now = Date.now();
+-    update(d => {
+-      d.owner = { id: "owner", name: "Owner", username: "owner" };
+-      d.members = [{ username: "admin", name: "Admin", role: "Admin", createdAt: new Date(now).toISOString() }];
+-      d.grants.push({ id: "admin-grant", username: "admin", deviceId: device, access: "full",
+-        accepted: true, expiresAt: null, inviteUntil: now + 60_000 });
+-      d.devices = [{ id: device, name: "Office", type: "desktop", credentialHash: hashToken(credential), settings: {} }];
+-      d.sessions[hashToken(owner)] = { createdAt: now, expiresAt: now + 60_000 };
+-      d.sessions[hashToken(admin)] = { member: "admin", createdAt: now, expiresAt: now + 60_000 };
+-    });
+-    const receive = async (socket: WebSocket) => {
+-      const [raw] = await once(socket, "message", { signal: AbortSignal.timeout(3000) });
+-      return JSON.parse(raw.toString());
+-    };
+-    const host = new WebSocket(ws + "/api/host", { headers: { authorization: "Bearer " + credential, "x-remote-device": device } });
+-    sockets.push(host);
+-    assert.equal((await receive(host)).op, "paired");
+-    const health = (privacy: true | string) => host.send(JSON.stringify({ op: "health", enabled: true, uptime: 1, monitors: [], privacy }));
+-    health(true);
+-    const view = async (token: string) => {
+-      const viewer = new WebSocket(ws + "/api/stream/" + device, { headers: { origin, cookie: "__Host-remote_session=" + token } });
+-      sockets.push(viewer);
+-      await once(viewer, "open");
+-      const intro = receive(viewer), start = receive(host);
+-      viewer.send(JSON.stringify({ access: "full" }));
+-      const request = await start;
+-      assert.equal((await intro).sessionId, request.id);
+-      return { viewer, request };
+-    };
+-    const unauthorised = await view(admin);
+-    assert.equal(unauthorised.request.ownerSession, false);
+-    const input = receive(host);
+-    unauthorised.viewer.send("privacy on");
+-    unauthorised.viewer.send("move 10 10");
+-    assert.equal((await input).op, "input");
+-    const stopped = receive(host);
+-    unauthorised.viewer.close();
+-    assert.equal((await stopped).op, "stop");
+-
+-    const session = await view(owner);
+-    assert.equal(session.request.ownerSession, true);
+-    const requested = receive(host);
+-    session.viewer.send("privacy on");
+-    assert.deepEqual(await requested, { op: "privacy", id: session.request.id, active: true });
+-    const confirmation = receive(session.viewer);
+-    host.send(JSON.stringify({ op: "privacy", id: session.request.id, active: true }));
+-    assert.deepEqual(await confirmation, { privacyActive: true });
+-    const color = receive(session.viewer);
+-    host.send(Buffer.concat([Buffer.from(session.request.id, "hex"), Buffer.from([6, 2])]));
+-    assert.deepEqual(await color, { colorFormat: "444" });
+-    health("Capture exclusion is unavailable");
+-    await fetch("http://127.0.0.1:" + addr.port + "/api/dashboard", { headers: { cookie: "__Host-remote_session=" + owner } });
+-    const next = receive(host);
+-    session.viewer.send("privacy on");
+-    session.viewer.send("move 20 20");
+-    assert.equal((await next).op, "input");
+-  } finally {
+-    for (const socket of sockets) socket.terminate();
+-    await new Promise<void>(resolve => server.close(() => resolve()));
+-    rmSync(path, { recursive: true, force: true });
+-  }
+-});
+-
+--- a/docs/settings.md
++++ b/docs/settings.md
+@@ -100,8 +100,6 @@
+ 
+ ## Session scope
+ 
+-The Owner can turn on Privacy mode in the session toolbar. Windows covers physical displays with a click-through message while the viewer continues to see the desktop. The control requires Windows 10 version 2004 or later and working capture exclusion.
+-
+ Stored in the browser, per device.
+ 
+ | Key | Default | Behavior | UI |

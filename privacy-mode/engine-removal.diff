@@ -1,0 +1,15 @@
+--- a/backend/native-host/src/capture/windows/RemoteWindowCover.cpp
++++ b/backend/native-host/src/capture/windows/RemoteWindowCover.cpp
+@@ -50,11 +50,7 @@
+     const HWND root = GetAncestor(window, GA_ROOT);
+     DWORD owner = 0;
+     GetWindowThreadProcessId(root, &owner);
+-    if (owner != process) return false;
+-    // The owner?s physical monitor overlay is excluded from capture, and lets input through.
+-    wchar_t className[64]{};
+-    GetClassNameW(root, className, static_cast<int>(std::size(className)));
+-    return wcscmp(className, L"RemotePrivacyOverlay") != 0;
++    return owner == process;
+ }
+ 
+ std::vector<DesktopRect> protectedWindows(DWORD process)

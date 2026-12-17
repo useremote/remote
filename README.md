@@ -8,6 +8,7 @@ Code removed from Remote that may be worth bringing back. This branch holds noth
 | `gaming-mode/` | A session switch that locked the mouse on connect | `128b7b8` |
 | `guest-links/` | Share links for people without an account | `e98a2a7` |
 | `moonlight-web-settings/` | Network, session and touch controller settings of the old engine | `5c26d31` |
+| `privacy-mode/` | Owner-only physical monitor overlay during a session | Uncommitted work based on `128b7b8` |
 
 ## Ideas
 
