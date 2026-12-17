@@ -1,0 +1,835 @@
+// Run with node apps/dashboard/tests/viewer.mjs. No host or dashboard account required.
+// Covers the stream transport (requested and granted access, permissions, approval, retries), adaptation,
+// personal controls, statistics, and the per-frame cost of the viewer. VIEWER_CAPTURE=<dir> saves screenshots.
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { build } from "esbuild";
+import { chromium } from "playwright-core";
+import { readFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { dirname, resolve } from "node:path";
+
+const root = resolve(import.meta.dirname, "..");
+const bundle = await build({
+  absWorkingDir: root, bundle: true, write: false, metafile: true, jsx: "automatic", jsxImportSource: "preact",
+  alias: { react: "preact/compat", "react-dom": "preact/compat", "react-dom/client": "preact/compat/client", "react/jsx-runtime": "preact/jsx-runtime" },
+  define: { "process.env.NODE_ENV": '"production"' },
+  stdin: { resolveDir: root, contents: `
+    import { render, h } from "preact";
+    import { SessionPage } from "./src/pages/session";
+    import { connectBackend } from "./src/lib/backend";
+    import { connectStream, mountStream, selectDisplay } from "./src/lib/stream";
+    import { timing } from "./src/lib/stream-adapt";
+    import { WebGlRenderer } from "../../engine/backend/headless/stream/renderers/WebGlRenderer.js";
+    import { getState, setState } from "./src/lib/store";
+    import { defaultDeviceSettings, defaultSessionSettings } from "./src/lib/types";
+    connectBackend({ mountStream });
+    const device = { id: "test", name: "Office PC", type: "desktop", access: "full", path: "Relayed",
+      settings: defaultDeviceSettings, health: { virtualDisplay: { state: "on", modes: [], screens: [
+        { id: 7, stream: 0, virtualized: true, x: 0, y: 0, width: 1920, height: 1080, hz: 60, rotation: 0 },
+        { id: 4, stream: 2, virtualized: false, x: 1920, y: 0, width: 1920, height: 1080, hz: 60, rotation: 0 }
+      ] } }, displays: [
+        { id:"0", label:"Desk", virtual:true, x:0, y:0, width:1920, height:1080, rotation:0 },
+        { id:"2", label:"Wide", virtual:false, x:1920, y:0, width:1920, height:1080, rotation:0 }] };
+    setState({ me: { id: "owner", name: "Owner", initials: "O", email: "o@example.test", role: "User" }, devices: [device], sessionDefaults: { ...defaultSessionSettings, video_enhancement:"off" } });
+    window.timing = timing;
+    window.WebGlRenderer = WebGlRenderer;
+    window.setState = setState;
+    window.getDevice = () => getState().devices[0];
+    window.setOwner = owner => setState(s => ({ me: { ...s.me, role: owner ? "Owner" : "User", primaryOwner: owner } }));
+    window.defaults = defaultSessionSettings;
+    window.settings = () => getState().sessionSettings.test ?? getState().sessionDefaults;
+    window.stats = () => getState().streamStats.test;
+    window.selectDisplay = selectDisplay;
+    window.connect = (access, phases) => connectStream("test", access, undefined, p => phases?.push(p));
+    const app = document.getElementById("root");
+    window.mount = access => render(h(SessionPage, {id:"test", requestedAccess: access}), app);
+    window.unmount = () => render(null, app);
+  ` },
+});
+// Compile the CSS from this test's sources using the production build's Tailwind inputs.
+const require = createRequire(import.meta.url);
+const tailwind = resolve(dirname(require.resolve("@tailwindcss/cli/package.json")), "dist/index.mjs");
+const kumoSources = Object.keys(bundle.metafile.inputs).filter(file => file.includes("node_modules/@cloudflare/kumo/dist/"));
+const css = execFileSync(process.execPath, [tailwind, "-i", "-", "-o", "-", "--minify"], {
+  cwd: root, encoding: "utf8",
+  input: ['@import "./src/app.css";', ...kumoSources.map(file => `@source "./${file}";`)].join("\n"),
+});
+const all = { input: true, elevated: true, displays: true, clipboard: false, files: false, audio: true };
+const browser = await chromium.launch({ executablePath: process.env.REMOTE_CHROMIUM });
+viewerChecks: try {
+  const page = await browser.newPage({ reducedMotion: "reduce", hasTouch: true });
+  const errors = [];
+  page.on("pageerror", e => errors.push(e.message));
+  page.setDefaultTimeout(8000);
+  await page.route("https://viewer.test/**", route => route.fulfill({ contentType: "text/html",
+    body: '<!doctype html><html lang="en" data-mode="dark" data-theme="kumo"><body><div id="root"></div></body></html>' }));
+  await page.goto("https://viewer.test/");
+  await page.addStyleTag({ content: css });
+  await page.evaluate(() => {
+    window.sockets = [];
+    window.configured = 0;
+    window.autoPong = undefined;
+    const picture = new OffscreenCanvas(640, 360).getContext("2d").canvas;
+    // connectStream asks the browser what it decodes before it opens the socket.
+    window.opened = async () => {
+      const n = sockets.length;
+      while (sockets.length === n) await new Promise(r => setTimeout(r, 5));
+      return ws;
+    };
+    window.WebSocket = class {
+      static OPEN = 1;
+      readyState = 1;
+      sent = [];
+      constructor() { sockets.push(this); window.ws = this; queueMicrotask(() => this.onopen()); }
+      send(text) {
+        this.sent.push(text);
+        if (text === "ping" && autoPong !== undefined) setTimeout(() => this.readyState === 1 && this.receive({ pong: true }), autoPong);
+      }
+      close(code) { this.closeCode = code; this.readyState = 3; }
+      get hello() { return JSON.parse(this.sent[0]); }
+      receive(message) { this.onmessage({ data: JSON.stringify(message) }); }
+      frame() { this.onmessage({data:new Uint8Array(125001).fill(1).buffer}); }
+      start(access, permissions) { this.receive({access, codec:"h264", displayId:0, permissions, sessionId:"s1"}); this.frame(); }
+      drop(code) { this.readyState = 3; this.onclose({code}); }
+    };
+    window.AudioDecoder = undefined;
+    window.VideoDecoder = class {
+      decodeQueueSize = 0;
+      static isConfigSupported(config) { return Promise.resolve({ supported: true, config }); }
+      constructor({output, error}) { this.output = output; window.failDecoder = error; }
+      configure(config) { configured++; window.activeCodec = config.codec; }
+      reset() {}
+      decode(chunk) { this.output(new VideoFrame(picture, { timestamp: chunk.timestamp })); }
+      close() {}
+    };
+  });
+  await page.addScriptTag({ content: bundle.outputFiles[0].text });
+  // Pings go out every second on their own, so they are left out of comparisons.
+  const sent = () => page.evaluate(() => ws.sent.filter(x => x !== "ping"));
+  const sockets = () => page.evaluate(() => sockets.length);
+
+  async function checkColor() {
+    // A linked host describes the actual profile before the first encoded keyframe.
+    await page.evaluate(() => {
+      localStorage.removeItem("remote.codec_failed");
+      setState({ me: { id: "owner", name: "Owner", initials: "O", username: "owner", role: "Owner", primaryOwner: true },
+        devices: [{ ...getDevice(), health: { enabled: true } }] });
+    });
+    const advanced = await sockets();
+    await page.evaluate(() => mount("full"));
+    await page.waitForFunction(n => sockets.length === n + 1, advanced);
+    assert.ok(await page.evaluate(() => ws.hello.decoders.hevcHdr && ws.hello.decoders.hevc444));
+    await page.evaluate(all => {
+      ws.receive({ access: "full", codec: "hevc", permissions: all, sessionId: "advanced" });
+      ws.receive({ colorFormat: "hdr" });
+      ws.frame();
+    }, all);
+    await page.locator("canvas").waitFor();
+    assert.match(await page.evaluate(() => activeCodec), /^hev1[.]2[.]/);
+    await page.evaluate(() => { ws.receive({ colorFormat: "444" }); ws.frame(); });
+    assert.match(await page.evaluate(() => activeCodec), /^hev1[.]4[.]/);
+    await page.evaluate(() => failDecoder());
+    await page.waitForFunction(n => sockets.length === n + 2, advanced);
+    assert.equal(await page.evaluate(() => ws.hello.decoders.hevc444), undefined);
+    await page.evaluate(all => ws.start("full", all), all);
+    await page.locator("canvas").waitFor();
+    assert.match(await page.evaluate(() => activeCodec), /^avc1[.]/);
+    await page.evaluate(() => unmount());
+  }
+
+  if (process.argv.includes("--color")) {
+    await checkColor();
+    assert.deepEqual(errors, []);
+    console.log("Viewer color checks passed");
+    break viewerChecks;
+  }
+
+  // Loading: the page says it is connecting until the first picture.
+  await page.evaluate(() => mount("user"));
+  await page.getByRole("status").getByText("Connecting").waitFor();
+  await page.waitForFunction(() => window.ws);
+  assert.equal(await page.evaluate(() => ws.hello.access), "user", "the handshake carries the mode asked for");
+  await page.evaluate(all => ws.start("user", all), all);
+  await page.locator("canvas").waitFor();
+  assert.equal(await page.getByText("Connecting").count(), 0);
+  assert.equal(await page.locator("canvas").getAttribute("data-decoded-size"), "640x360");
+
+  // Monitors and input under the granted permissions.
+  const picker = page.getByRole("button", {name:"Select monitor"});
+  await picker.focus();
+  await page.keyboard.press("Enter");
+  await page.getByText("Primary monitor", {exact:true}).waitFor();
+  await page.getByText("Wide", {exact:true}).click();
+  assert.ok((await sent()).includes("display 2"));
+  assert.equal(await page.evaluate(() => stats().displayId), 0);
+  await page.evaluate(() => {
+    selectDisplay("test","7");
+    selectDisplay("test","2\ndown 1");
+    ws.receive({displayId:2});
+    ws.frame();
+  });
+  await page.evaluate(() => ws.receive({ pong: true, hostRttMs: 12 }));
+  await page.waitForFunction(() => stats().telemetry?.rttMs !== undefined);
+  const stats = await page.evaluate(() => window.stats());
+  assert.equal(stats.displayId, 2);
+  assert.equal(stats.access, "user");
+  assert.deepEqual(stats.permissions, all);
+  assert.ok(stats.fps >= 1);
+  assert.ok(parseFloat(stats.bitrate) > 0);
+  assert.ok(stats.latencyMs >= 0);
+  assert.equal(stats.telemetry.hostRttMs, 12);
+  assert.equal(stats.droppedFrames, "0");
+  assert.equal(stats.hardwareDecode, true);
+  assert.ok(stats.startupMs >= 0);
+  assert.equal(await page.evaluate(() => configured), 1);
+  assert.deepEqual((await sent()).filter(x => x.startsWith("display")), ["display 2"]);
+  // The monitor menu. Physical monitors and virtual displays are two groups. Add sits at the bottom, above the
+  // multiple monitors switch, and a virtual display is removed by the X at the right edge of its own row.
+  await page.evaluate(() => setOwner(true));
+  await picker.click();
+  const menu = page.getByRole("menu");
+  await menu.getByText("Add virtual display", { exact:true }).waitFor();
+  assert.equal(await page.getByText("Advanced", { exact:true }).count(), 0);
+  assert.deepEqual(await menu.getByRole("group").evaluateAll(groups => groups.map(g => g.getAttribute("aria-labelledby") && document.getElementById(g.getAttribute("aria-labelledby")).textContent)), ["Monitors", "Virtual displays"]);
+  const row = name => menu.getByRole("menuitem", { name }).first();
+  const order = await menu.getByText(/^(Primary monitor|Wide|Virtual display 1|Arrange monitors|Add virtual display|Multiple monitors)$/).evaluateAll(els =>
+    els.map(el => [el.textContent, el.getBoundingClientRect().top]));
+  assert.deepEqual(order.map(x => x[0]), ["Primary monitor", "Wide", "Virtual display 1", "Arrange monitors", "Add virtual display", "Multiple monitors"]);
+  assert.deepEqual(order.map(x => x[1]), [...order.map(x => x[1])].sort((a, b) => a - b), "listed top to bottom in that order");
+  const wide = await menu.getByText("Wide", { exact:true }).boundingBox();
+  const virtualTitle = await menu.getByText("Virtual displays", { exact:true }).boundingBox();
+  assert.ok(wide.y < virtualTitle.y && virtualTitle.y < (await menu.getByText("Virtual display 1", { exact:true }).boundingBox()).y, "physical first, then the virtual group");
+  const x = menu.getByRole("button", { name:"Remove Virtual display 1" });
+  const rowBox = await menu.getByRole("menuitem", { name: /Virtual display 1/ }).boundingBox();
+  const xBox = await x.boundingBox();
+  assert.ok(rowBox.x + rowBox.width - (xBox.x + xBox.width) < 16, "the remove control is at the row's right edge");
+  assert.equal(await menu.getByRole("button", { name: /Remove/ }).count(), 1, "only a virtual display can be removed");
+  if (process.env.VIEWER_CAPTURE) await page.screenshot({path: resolve(process.env.VIEWER_CAPTURE, "monitor-menu.png")});
+  await x.click();
+  assert.equal((await sent()).at(-1), "virtual edit " + JSON.stringify({ remove:7 }));
+  assert.equal(await menu.count(), 1, "removing keeps the menu open");
+  await menu.getByText("Add virtual display", { exact:true }).click();
+  assert.equal((await sent()).at(-1), "virtual edit " + JSON.stringify("add"));
+  // Anyone else is not offered Add or the X at all.
+  await page.evaluate(() => setOwner(false));
+  await picker.click();
+  await menu.getByText("Arrange monitors", { exact:true }).waitFor();
+  assert.equal(await menu.getByText("Add virtual display", { exact:true }).count(), 0);
+  assert.equal(await menu.getByRole("button", { name: /Remove/ }).count(), 0);
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => setOwner(true));
+
+  // Multiple monitors: a checkbox to the left of every display, every display checked the first time. The choice is
+  // this viewer's and survives a reload of the page.
+  await picker.click();
+  await menu.getByRole("menuitemcheckbox", { name: "Multiple monitors" }).click();
+  await menu.getByRole("menuitemcheckbox", { name: "Wide" }).waitFor();
+  const boxes = menu.getByRole("menuitemcheckbox", { name: /^(Wide|Virtual display 1)/ });
+  assert.equal(await boxes.count(), 2);
+  for (const name of ["Wide", "Virtual display 1"]) {
+    const item = menu.getByRole("menuitemcheckbox", { name });
+    assert.equal(await item.getAttribute("aria-checked"), "true", name + " is checked at first");
+    const [check, label] = [await item.locator("[role=checkbox]").boundingBox(), await item.getByText(name, { exact:true }).boundingBox()];
+    assert.ok(check.x + check.width <= label.x + 1, "the checkbox is to the left of " + name);
+  }
+  await menu.getByRole("menuitemcheckbox", { name: "Wide" }).click();
+  assert.equal(await menu.getByRole("menuitemcheckbox", { name: "Wide" }).getAttribute("aria-checked"), "false");
+  await menu.getByRole("menuitemcheckbox", { name: "Virtual display 1" }).click();
+  assert.equal(await menu.getByRole("menuitemcheckbox", { name: "Virtual display 1" }).getAttribute("aria-checked"), "true", "the last checked display stays checked");
+  const saved = await page.evaluate(() => JSON.parse(localStorage.getItem("remote.monitors.test")));
+  assert.deepEqual([saved.multi, saved.selected], [true, ["0"]]);
+  assert.equal((await sent()).filter(x => x.startsWith("virtual edit")).length, 2, "choosing displays never changes the computer");
+  await page.keyboard.press("Escape");
+  // Off and on again: the last selection returns.
+  await picker.click();
+  await menu.getByRole("menuitemcheckbox", { name: "Multiple monitors" }).click();
+  await menu.getByRole("menuitem", { name: "Primary monitor" }).waitFor();
+  await menu.getByRole("menuitemcheckbox", { name: "Multiple monitors" }).click();
+  assert.equal(await menu.getByRole("menuitemcheckbox", { name: "Virtual display 1" }).getAttribute("aria-checked"), "true");
+  assert.equal(await menu.getByRole("menuitemcheckbox", { name: "Wide" }).getAttribute("aria-checked"), "false");
+  await menu.getByRole("menuitemcheckbox", { name: "Multiple monitors" }).click();
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => localStorage.removeItem("remote.monitors.test"));
+
+  // Arrange monitors is the viewer's own layout. It opens from the menu and from the session settings, needs no
+  // display permission, and changes nothing on the computer.
+  await page.getByRole("button", { name: "Session settings" }).click();
+  const settingsDialog = page.getByRole("dialog", { name: "Session settings" });
+  assert.equal(await settingsDialog.getByRole("combobox", { name: "Frame rate" }).count(), 0, "stream settings are not repeated in the popup");
+  await settingsDialog.getByRole("button", { name: "Arrange monitors" }).click();
+  const layout = page.getByRole("dialog", { name:"Arrange monitors" });
+  await layout.waitFor();
+  assert.equal(await layout.getByLabel("Width", { exact:true }).count() + await layout.getByLabel("Rotation").count() + await layout.getByLabel("Refresh rate (Hz)").count(), 0,
+    "no size, rotation or refresh fields: only the place of each display is arranged");
+  if (process.env.VIEWER_CAPTURE) await page.screenshot({path: resolve(process.env.VIEWER_CAPTURE, "layout.png")});
+  const block = layout.getByRole("button", { name:"Move Virtual display 1" });
+  const rect = await block.boundingBox();
+  await page.mouse.move(rect.x + 20, rect.y + 20);
+  await page.mouse.down();
+  await page.mouse.move(rect.x + 10, rect.y + 20, { steps: 2 });
+  await page.mouse.up();
+  assert.ok(Number(await layout.getByLabel("Left", { exact:true }).inputValue()) < 0);
+  const viewport = page.viewportSize();
+  await page.setViewportSize({ width: 390, height: 780 });
+  if (process.env.VIEWER_CAPTURE) await page.screenshot({path: resolve(process.env.VIEWER_CAPTURE, "layout-mobile.png")});
+  await layout.getByRole("checkbox", { name:"Wide" }).tap();
+  await page.setViewportSize(viewport);
+  await layout.getByRole("button", { name:"Move Wide" }).press("ArrowDown");
+  const editsBefore = (await sent()).filter(line => line.startsWith("virtual edit")).length;
+  await layout.getByRole("button", { name:"Apply" }).click();
+  await settingsDialog.getByRole("button", { name: "Done" }).click();
+  const placed = await page.evaluate(() => JSON.parse(localStorage.getItem("remote.monitors.test")).placed);
+  assert.deepEqual(placed.map(p => p.id), ["0", "2"]);
+  assert.ok(placed[0].x < 0 && placed[1].y === 1, "the places moved in this viewer's layout");
+  assert.equal((await sent()).filter(line => line.startsWith("virtual edit")).length, editsBefore, "arranging sends nothing to the computer");
+  await page.getByRole("button", { name: "Select monitor" }).click();
+  await menu.getByText("Arrange monitors", { exact:true }).click();
+  const again = page.getByRole("dialog", { name:"Arrange monitors" });
+  await again.waitFor();
+  assert.ok(Number(await again.getByLabel("Left", { exact:true }).inputValue()) < 0, "the saved layout is what opens");
+  await again.getByRole("button", { name:"Cancel" }).click();
+  await page.locator("canvas").press("a");
+  assert.ok((await sent()).includes("down 65"));
+
+  // A live revoke: input stops at once and nothing is sent, not even releases. A grant brings it back.
+  await page.evaluate(all => ws.receive({ permissions: { ...all, input: false, displays: false } }), all);
+  const before = (await sent()).length;
+  await page.locator("canvas").press("b");
+  await page.locator("canvas").click();
+  await page.evaluate(() => selectDisplay("test", "0"));
+  assert.equal((await sent()).length, before, "nothing crosses after a revoke");
+  assert.equal(await page.evaluate(() => stats().permissions.input), false);
+  await picker.click();
+  await page.getByText("Display changes are not allowed.").filter({ visible: true }).first().waitFor();
+  assert.equal(await page.getByText("Add virtual display", { exact:true }).getAttribute("aria-disabled"), "true");
+  assert.equal(await page.getByRole("button", { name: "Remove Virtual display 1" }).isDisabled(), true);
+  // A view arrangement needs no display permission: View only sessions open it too.
+  assert.equal(await page.getByText("Arrange monitors", { exact:true }).getAttribute("aria-disabled"), null);
+  await page.getByText("Arrange monitors", { exact:true }).click();
+  await page.getByRole("dialog", { name:"Arrange monitors" }).waitFor();
+  await page.getByRole("dialog", { name:"Arrange monitors" }).getByRole("button", { name:"Cancel" }).click();
+  await page.evaluate(all => ws.receive({ permissions: all }), all);
+  await page.locator("canvas").press("c");
+  assert.ok((await sent()).includes("down 67"));
+  await page.evaluate(() => setOwner(false));
+
+  // Statistics: plain words first for everyone, full detail behind "Advanced", and what a role may not see is left out.
+  {
+    await page.getByRole("button",{name:"Statistics", exact:true}).click();
+    const simple = page.getByTestId("stats-simple");
+    await simple.waitFor();
+    for (const label of ["Connection", "Delay", "Picture", "Smoothness", "Quality"]) await simple.getByText(label, { exact:true }).waitFor();
+    assert.equal(await page.getByText("Dropped by this browser").count(), 0, "technical rows wait behind Advanced");
+    assert.equal(await page.getByText("Packet loss").count(), 0);
+    await page.getByRole("switch", { name:"Advanced" }).click();
+    await page.getByText("Dropped by this browser").waitFor();
+    await page.getByText("Packet loss", { exact:true }).waitFor();
+    await page.getByText("Not reported by the browser").waitFor();
+    // Not the owner: the host's own counters and the encoder are not disabled or labelled, they are not there.
+    assert.equal(await page.getByText("Captured by the host", { exact:true }).count(), 0);
+    assert.equal(await page.getByText("Host encode", { exact:true }).count(), 0);
+    assert.equal(await page.getByText("Shown to the owner only").count(), 0);
+    // Host engine statistics: only the owner asks, about once a second while the overlay is open.
+    await page.waitForTimeout(1200);
+    assert.ok(!(await sent()).includes("stats"), "only the owner polls the engine");
+    // Same person, now the owner: stream choices are kept per person, so a different id would reload them and close this panel.
+    await page.evaluate(() => setState(s => ({ me: { ...s.me, role: "Owner", primaryOwner: true } })));
+    await page.getByText("Not reported by the host").first().waitFor();
+    await page.waitForFunction(() => ws.sent.includes("stats"));
+    await page.evaluate(() => ws.receive({ engineStats: { version: 1, displayId: 2, windowMs: 1000, captured: 3000, encoded: 3010,
+      capturedFps: 59.6, encodedFps: 60, captureMissed: 7, captureDuplicates: 0, captureTimeouts: 3, encodedRepeats: 10,
+      preEncodeDrops: 1, cadenceSkips: 1, encoderDrops: 2, encoderQueueOverflows: 4, encoderQueueDepth: 1, encodeSamples: 60,
+      encodeMsAvg: 3.24, encodeMsP95: 5.06, hostInputToEncodeMs: 21.5 } }));
+    const row = label => page.getByText(label, {exact:true}).locator("xpath=following-sibling::dd").textContent();
+    await page.getByText("3.2 ms, p95 5.1 ms").waitFor();
+    assert.equal(await row("Input to encode, host only"), "21.5 ms");
+    assert.equal(await row("Captured by the host"), "60 fps");
+    assert.equal(await row("Encoded by the host"), "60 fps");
+    assert.equal(await row("Missed by host capture"), "7");
+    assert.equal(await row("Host encoder failures"), "2");
+    assert.equal(await row("Replaced in encoder queue"), "4");
+    await page.getByText(/not end-to-end latency/).waitFor();
+    // A malformed report changes nothing; an engine that stops answering is shown as not reporting.
+    await page.evaluate(() => ws.receive({ engineStats: { version: 1, displayId: 2, encodedFps: "fast" } }));
+    assert.equal(await row("Input to encode, host only"), "21.5 ms");
+    if (process.env.VIEWER_CAPTURE) await page.screenshot({path: resolve(process.env.VIEWER_CAPTURE,"viewer-stats.png")});
+    await page.getByRole("switch", { name:"Advanced" }).click();
+    await simple.waitFor();
+    await page.getByRole("button",{name:"Close statistics"}).click();
+    await page.evaluate(() => setState({ me: null }));
+  }
+
+  // 4005: access changed. The retry asks for no more than was granted, and the server may lower it.
+  await page.evaluate(() => ws.drop(4005));
+  await page.getByText(/Connection lost/).waitFor();
+  await page.waitForFunction(() => sockets.length === 2);
+  assert.equal(await page.evaluate(() => ws.hello.access), "user");
+  await page.evaluate(all => ws.start("view", { ...all, input: false, elevated: false }), all);
+  await page.locator("canvas").waitFor();
+  const quiet = (await sent()).length;
+  await page.locator("canvas").press("a");
+  assert.equal((await sent()).length, quiet, "view only sends no input");
+  assert.equal(await page.getByRole("button", { name: "Lock mouse" }).isDisabled(), true, "view only cannot lock the mouse");
+  await page.evaluate(() => ws.drop(4012));
+  await page.getByText(/Connection lost/).waitFor();
+  assert.equal(await page.evaluate(() => window.stats().fps), undefined);
+  await page.waitForFunction(() => sockets.length === 3);
+  assert.equal(await page.evaluate(() => ws.hello.access), "view", "retries keep the lowered mode");
+  // An intro granting more than was asked for is refused.
+  await page.evaluate(() => ws.start("full"));
+  await page.getByText("Invalid stream response.").waitFor();
+  await page.evaluate(() => unmount());
+
+  // Approval: the owner has to approve, and the page waits without timing out.
+  const phases = await page.evaluate(async all => {
+    const phases = [];
+    const pending = connect("full", phases);
+    await opened();
+    ws.receive({ pending: "approval" });
+    const waiting = window.stats().phase;
+    ws.start("full", all);
+    await pending;
+    return [...phases, waiting];
+  }, all);
+  assert.deepEqual(phases, ["connecting", "approval", "connecting", "Approval"]);
+  await page.evaluate(() => mount("full"));
+  await page.locator("canvas").waitFor();
+  assert.equal(await sockets(), 4, "mounting reuses the approved stream");
+  await page.evaluate(() => setState({ sessionSettings: { test: { ...settings(), shortcut_key: "F8", shortcut_action: "Alt+Tab" } } }));
+  const beforeShortcut = (await sent()).length;
+  await page.locator("canvas").press("F8");
+  assert.deepEqual((await sent()).slice(beforeShortcut), ["down 18", "down 9", "up 9", "up 18"]);
+  await page.evaluate(() => unmount());
+  await page.evaluate(async () => {
+    const pending = connect("full").catch(e => e.message);
+    await opened();
+    ws.receive({ pending: "approval" });
+    ws.drop(4003);
+    window.declined = await pending;
+  });
+  assert.equal(await page.evaluate(() => window.declined), "The owner declined this session.");
+
+  // A terminal close between the Connect page and Session page must survive mounting.
+  await page.evaluate(async all => {
+    const pending = connect("full");
+    await opened();
+    ws.start("full", all);
+    await pending;
+    selectDisplay("test", "2");
+    ws.drop(4003);
+    mount("full");
+  }, all);
+  await page.getByText(/don't have access/).waitFor();
+  assert.ok((await sent()).includes("display 2"));
+  await page.evaluate(() => unmount());
+
+  // Adaptation: queueing lowers the bitrate by reconnecting and keeps the old picture until approval or new video.
+  await page.evaluate(() => {
+    Object.assign(timing, { graceMs: 0, window: 2, downAfter: 2, cooldownMs: 0 });
+    setState({ streamStats: {}, sessionSettings: { test: { ...defaults, video_enhancement: "off", stream_bitrate_auto: false, stream_bitrate: 20000 } } });
+    autoPong = 0;
+    mount("full");
+  });
+  await page.waitForFunction(() => sockets.length === 7);
+  await page.evaluate(all => ws.start("user", all), all);
+  await page.locator("canvas").waitFor();
+  await page.waitForFunction(() => window.stats().telemetry?.rttBaseMs !== undefined);
+  await page.evaluate(() => { autoPong = 400; });
+  await page.waitForFunction(() => sockets.length === 8, null, { timeout: 15000 });
+  await page.getByText("Adjusting the stream to this connection.").waitFor();
+  assert.equal(await page.locator("canvas").count(), 1, "the last picture stays while the new stream starts");
+  const adapted = await page.evaluate(() => ws.hello);
+  assert.equal(adapted.stream_bitrate_auto, false);
+  assert.equal(adapted.stream_bitrate, 14000);
+  assert.equal(adapted.access, "user", "adaptation keeps the granted access cap");
+  assert.equal(await page.evaluate(() => sockets.at(-2).closeCode), 4008, "the old socket identifies a planned restart");
+  await page.evaluate(() => ws.receive({ pending: "approval" }));
+  await page.getByText("Waiting for the owner to approve this session.").waitFor();
+  assert.equal(await page.locator("canvas").count(), 0, "approval hides the old picture");
+  assert.deepEqual(await sent(), [JSON.stringify(adapted)], "approval sends neither input nor telemetry pings");
+  await page.evaluate(all => { autoPong = 0; ws.start("user", all); }, all);
+  await page.waitForFunction(() => window.stats().phase === "Connected");
+  assert.equal(await page.locator("canvas").count(), 1, "the old picture is gone once the new one shows");
+  await page.waitForFunction(() => window.stats().adapt?.held === "14 Mbps");
+  await page.evaluate(() => {
+    setState({ sessionSettings: { test: { ...settings(), stream_bitrate: 12000 } } });
+    autoPong = 400;
+  });
+  await page.waitForFunction(() => window.stats().telemetry?.queueDelayMs > 150);
+  await page.waitForTimeout(2200);
+  assert.equal(await sockets(), 8, "adaptation leaves pending bitrate edits for the viewer to apply");
+  assert.equal(await page.evaluate(() => stats().adapt.ceilingKbps), 20000, "telemetry reports the applied ceiling");
+  await page.evaluate(() => {
+    setState({ sessionSettings: { test: { ...settings(), stream_bitrate: 20000 } } });
+    autoPong = 0;
+  });
+  await page.evaluate(() => Object.assign(timing, { graceMs: 1e9 }));
+
+  // Personal controls: a video change waits for Apply now, which restarts the stream with it.
+  {
+    await page.getByRole("button", { name: "Stream settings" }).click();
+    await page.getByText("Up to date.").waitFor();
+    assert.equal(await page.getByRole("switch", { name: "Adapt to the connection" }).count(), 0, "advanced options stay out of the popover");
+    assert.equal(await page.getByRole("slider", { name: "Maximum bitrate" }).count(), 0);
+    // Frame rate lists common rates and ends in Custom.
+    await page.getByRole("combobox", { name: "Frame rate" }).click();
+    for (const rate of [24, 48, 50, 75, 100, 165, 240]) await page.getByRole("option", { name: rate + " fps" }).waitFor();
+    await page.getByRole("option", { name: "165 fps" }).click();
+    assert.equal(await page.evaluate(() => settings().stream_fps), 165);
+    await page.getByRole("combobox", { name: "Frame rate" }).click();
+    await page.getByRole("option", { name: "Custom" }).click();
+    await page.getByRole("spinbutton", { name: "Frame rate, custom" }).fill("85");
+    assert.equal(await page.evaluate(() => settings().stream_fps), 85);
+    await page.getByRole("combobox", { name: "Frame rate" }).click();
+    await page.getByRole("option", { name: "Match display" }).click();
+    assert.equal(await page.evaluate(() => settings().stream_fps), 0);
+    // Access: the current level is marked, a change asks first and Cancel changes nothing.
+    assert.equal(await page.getByRole("button", { name: "User Access" }).getAttribute("aria-pressed"), "true");
+    await page.getByRole("button", { name: "View Only" }).click();
+    await page.getByRole("dialog", { name: "Switch to View Only?" }).getByRole("button", { name: "Cancel" }).click();
+    assert.equal(await page.evaluate(() => stats().access), "user");
+    // Advanced options are set outside the popover: the popup holds them, not the toolbar.
+    await page.evaluate(() => setState({ sessionSettings: { test: { ...settings(), stream_adaptive: false, stream_bitrate_auto: false, stream_bitrate: 19000 } } }));
+    await page.getByRole("button", { name: "Stream settings" }).click();
+    // Spacing: Scaling fills the row evenly and Access is one joined group of equal buttons.
+    {
+      const group = await page.getByRole("group", { name: "Access level" }).boundingBox();
+      const tabs = await page.getByRole("tab").evaluateAll(els => els.map(el => el.getBoundingClientRect()).map(r => ({ x: r.x, w: r.width })));
+      const scaling = tabs.slice(-3);
+      assert.ok(Math.abs(scaling[0].w - scaling[1].w) <= 2 && Math.abs(scaling[1].w - scaling[2].w) <= 2, "the three scaling tabs are the same width");
+      const list = await page.getByRole("group", { name: "Scaling", exact: true }).getByRole("tablist").boundingBox();
+      assert.ok(Math.abs(list.width - group.width) <= 2, "Scaling spans the same width as Access: no empty area on its right");
+      const buttons = await page.getByRole("group", { name: "Access level" }).getByRole("button").evaluateAll(els => els.map(el => el.getBoundingClientRect()).map(r => ({ x: r.x, w: r.width })));
+      assert.equal(buttons.length, 3);
+      assert.ok(Math.max(...buttons.map(b => b.w)) - Math.min(...buttons.map(b => b.w)) <= 2, "the access buttons are the same width");
+      assert.ok(buttons.every((b, i) => i === 0 || Math.abs(b.x - (buttons[i - 1].x + buttons[i - 1].w)) <= 1.5), "with no gaps between them");
+      if (process.env.VIEWER_CAPTURE) await page.screenshot({path: resolve(process.env.VIEWER_CAPTURE, "stream-panel.png")});
+    }
+    // Orientation starts as the display's own. A physical monitor cannot be turned from here, and says why.
+    {
+      const orientation = page.getByRole("combobox", { name: "Orientation" });
+      await page.evaluate(() => ws.receive({ displayId: 2 }));
+      await page.waitForFunction(() => stats().displayId === 2);
+      assert.equal(await orientation.textContent(), "Landscape");
+      await orientation.click();
+      assert.equal(await page.getByRole("option", { name: /^Portrait$/ }).getAttribute("aria-disabled"), "true");
+      assert.equal(await page.getByRole("option", { name: /^Landscape$/ }).getAttribute("aria-disabled"), null);
+      await page.keyboard.press("Escape");
+      await page.getByTestId("orientation-reason").waitFor();
+      assert.match(await page.getByTestId("orientation-reason").textContent(), /Only a virtual display can be turned/);
+      // A monitor already at 1080 x 1920 is portrait without being asked.
+      await page.evaluate(() => setState(s => ({ devices: [{ ...s.devices[0], displays: s.devices[0].displays.map(d => d.id === "2" ? { ...d, width: 1080, height: 1920 } : d) }] })));
+      await page.waitForFunction(() => document.querySelector('[role=combobox][aria-label="Orientation"]')?.textContent === "Portrait");
+      await page.evaluate(() => setState(s => ({ devices: [{ ...s.devices[0], displays: s.devices[0].displays.map(d => d.id === "2" ? { ...d, width: 1920, height: 1080 } : d) }] })));
+      // A virtual display, for the owner while the stream may change displays, can be turned and made any size.
+      await page.evaluate(() => { setOwner(true); ws.receive({ displayId: 0 }); });
+      await page.waitForFunction(() => stats().displayId === 0);
+      assert.equal(await orientation.isDisabled(), false);
+      const editsAtStart = (await sent()).filter(line => line.startsWith("virtual edit")).length;
+      await orientation.click();
+      await page.getByRole("option", { name: "Portrait (flipped)" }).click();
+      const turn = JSON.parse((await sent()).filter(line => line.startsWith("virtual edit ")).at(-1).slice(13));
+      assert.deepEqual(turn, { arrange: [{ id: 7, virtualized: true, x: 0, y: 0, width: 1080, height: 1920, hz: 60, rotation: 3 }] });
+      await page.getByRole("combobox", { name: "Resolution" }).click();
+      await page.getByRole("option", { name: "2560 × 1440" }).click();
+      const sized = JSON.parse((await sent()).filter(line => line.startsWith("virtual edit ")).at(-1).slice(13));
+      assert.deepEqual([sized.arrange[0].width, sized.arrange[0].height, sized.arrange[0].rotation], [2560, 1440, 0], "the virtual display itself is remade at the size, with no limit to the list");
+      assert.equal((await sent()).filter(line => line.startsWith("virtual edit")).length, editsAtStart + 2);
+      assert.equal(await page.evaluate(() => settings().stream_resolution), "2560x1440");
+      // Someone who may not change displays only streams at the size.
+      await page.evaluate(() => { setOwner(false); ws.receive({ displayId: 2 }); });
+      await page.waitForFunction(() => stats().displayId === 2);
+      await page.getByRole("combobox", { name: "Resolution" }).click();
+      await page.getByRole("option", { name: "1920 × 1080" }).click();
+      assert.equal((await sent()).filter(line => line.startsWith("virtual edit")).length, editsAtStart + 2, "a physical monitor is never remade");
+    }
+    await page.getByRole("tab", { name: "Fill" }).click();
+    await page.waitForFunction(() => document.querySelector("canvas").classList.contains("object-cover"));
+    // Resolution: Custom reveals its box to the right of the select, never disabled, and every size is kept.
+    const resolution = page.getByRole("combobox", { name: "Resolution" });
+    await resolution.click();
+    for (const size of ["854 × 480", "1920 × 1080", "2560 × 1440", "3840 × 2160", "Custom"]) await page.getByRole("option", { name: size }).waitFor();
+    await page.getByRole("option", { name: "Custom" }).click();
+    const typed = page.getByRole("textbox", { name: "Resolution, custom size" });
+    assert.equal(await typed.isDisabled(), false);
+    const [selectBox, typedBox] = [await resolution.boundingBox(), await typed.boundingBox()];
+    assert.ok(typedBox.x >= selectBox.x + selectBox.width - 1, "the box is to the right of the select");
+    assert.ok(Math.abs(typedBox.y - selectBox.y) < 8, "and on the same line");
+    await typed.fill("1600 x 900");
+    assert.deepEqual(await page.evaluate(() => [settings().stream_custom_width, settings().stream_custom_height]), [1600, 900]);
+    await typed.fill("100 x 100");
+    await page.getByText("Streams start at 360 pixels on a side.").waitFor();
+    await typed.fill("5000 x 900");
+    await page.getByText("The encoder and browsers stop at 4096 pixels on a side.").waitFor();
+    await typed.fill("sideways");
+    await page.getByText("Enter a size such as 2560 x 1440.").waitFor();
+    assert.deepEqual(await page.evaluate(() => [settings().stream_custom_width, settings().stream_custom_height]), [1600, 900], "an unusable size is never saved");
+    await typed.fill("1600 x 900");
+    assert.equal(await sockets(), 8, "pending controls leave the active stream running");
+    await page.getByText("Changes apply when the stream restarts.").waitFor();
+    if (process.env.VIEWER_CAPTURE) await page.screenshot({path: resolve(process.env.VIEWER_CAPTURE,"viewer-controls.png")});
+    await page.getByRole("button", { name: "Apply now" }).click();
+    await page.waitForFunction(() => sockets.length === 9);
+    const applied = await page.evaluate(() => ws.hello);
+    assert.equal(applied.stream_bitrate, 19000, "the new manual ceiling goes out on apply");
+    assert.equal(applied.stream_resolution, "custom");
+    assert.equal(applied.stream_custom_width, 1600);
+    assert.equal(applied.stream_custom_height, 900);
+    assert.equal(applied.access, "user");
+    assert.equal(applied.stream_adaptive, false);
+    await page.evaluate(all => ws.start("user", all), all);
+    await page.waitForFunction(() => window.stats().phase === "Connected");
+    await page.keyboard.press("Escape");
+    await page.evaluate(() => setState({ sessionSettings: { test: { ...settings(), shortcut_key: "F8", shortcut_action: "Alt+Tab" } } }));
+    await page.getByRole("button", { name: "Session settings" }).click();
+    const dialog = page.getByRole("dialog", { name: "Session settings" });
+    assert.equal(await dialog.getByRole("heading", { name: "Viewer settings backup" }).count(), 0, "Advanced starts closed");
+    await dialog.getByRole("button", { name: "Advanced" }).click();
+    await dialog.getByRole("heading", { name: "Viewer settings backup" }).waitFor();
+    assert.equal(await dialog.getByText("Preset", { exact: true }).count(), 0);
+    const [download] = await Promise.all([page.waitForEvent("download"), dialog.getByRole("button", { name: "Export settings" }).click()]);
+    const backup = JSON.parse(await readFile(await download.path(), "utf8"));
+    assert.equal(backup.format, "remote-viewer-v1");
+    assert.equal(backup.preferences.stream_bitrate, 19000);
+    assert.equal(backup.preferences.shortcut_key, undefined);
+    const file = dialog.locator('input[type="file"]');
+    const upload = preferences => file.setInputFiles({ name: "remote-viewer.json", mimeType: "application/json",
+      buffer: Buffer.from(JSON.stringify({ ...backup, preferences })) });
+    await upload({ video_codec: "hevc" });
+    await dialog.getByText("Choose a valid Remote viewer settings backup.").waitFor();
+    await upload({ stream_bitrate: 12000 });
+    await dialog.getByText(/Preferences imported/).waitFor();
+    assert.equal(await page.evaluate(() => settings().stream_bitrate), 12000);
+    // Remote shortcuts: the old single shortcut is the first row, a repeated key is refused, the reference lists them.
+    const bindings = () => page.evaluate(() => settings().shortcut_bindings);
+    assert.equal(await bindings(), "");
+    await dialog.getByRole("button", { name: "Add a shortcut" }).click();
+    assert.equal(await bindings(), '[{"trigger":"F8","action":"Alt+Tab"},{"trigger":"F7","action":"Alt+Tab"}]');
+    await dialog.getByRole("combobox", { name: "Shortcut 2 key" }).click();
+    await page.getByRole("option", { name: "F8", exact: true }).click();
+    await dialog.getByRole("alert").getByText(/F8 is already used.*not saved/).waitFor();
+    assert.equal(await bindings(), '[{"trigger":"F8","action":"Alt+Tab"},{"trigger":"F7","action":"Alt+Tab"}]');
+    await dialog.getByRole("combobox", { name: "Shortcut 2 key" }).click();
+    await page.getByRole("option", { name: "F9", exact: true }).click();
+    assert.equal(await dialog.getByRole("alert").count(), 0);
+    assert.equal(await page.evaluate(() => settings().shortcut_key), "off");
+    await dialog.getByRole("button", { name: "Keyboard shortcut reference" }).click();
+    const reference = page.getByRole("dialog", { name: "Keyboard shortcuts" });
+    await reference.getByRole("table", { name: "Remote shortcuts" }).getByText("F9").waitFor();
+    await reference.getByRole("table", { name: "Session shortcuts" }).getByText("Hold for 1 second to show the toolbar").waitFor();
+    await reference.getByRole("button", { name: "Done" }).click();
+    await reference.waitFor({ state: "hidden" });
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    assert.equal(await bindings(), "");
+    assert.equal(await page.evaluate(() => settings().shortcut_key), "F8");
+    assert.equal(await page.evaluate(() => settings().stream_bitrate), 19000);
+    // ? opens the reference outside the picture; inside the picture it is typed on the computer instead.
+    await dialog.waitFor({ state: "hidden" });
+    await page.evaluate(() => document.activeElement?.blur());
+    await page.keyboard.press("?");
+    await page.getByRole("dialog", { name: "Keyboard shortcuts" }).waitFor();
+    await page.keyboard.press("Escape");
+    await page.getByRole("dialog", { name: "Keyboard shortcuts" }).waitFor({ state: "hidden" });
+    await page.getByRole("button", { name: "Keyboard shortcuts" }).click();
+    await page.getByRole("dialog", { name: "Keyboard shortcuts" }).waitFor();
+    await page.keyboard.press("Escape");
+    await page.getByRole("dialog", { name: "Keyboard shortcuts" }).waitFor({ state: "hidden" });
+    await page.locator("canvas").focus();
+    await page.keyboard.press("?");
+    assert.equal(await page.getByRole("dialog", { name: "Keyboard shortcuts" }).count(), 0);
+    await page.setViewportSize({ width: 700, height: 700 });
+    const disconnect = page.getByRole("button", { name: "Disconnect", exact: true });
+    const disconnectBounds = await disconnect.boundingBox();
+    assert.ok(disconnectBounds.x + disconnectBounds.width <= 700);
+    await page.setViewportSize({ width: 375, height: 667 });
+    const streamControls = page.getByRole("button", { name: "Stream settings" });
+    await streamControls.tap();
+    const controls = page.getByRole("dialog", { name: "Stream", exact: true });
+    await controls.waitFor();
+    const bounds = await controls.boundingBox();
+    assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= 375 && bounds.y + bounds.height <= 667);
+    if (process.env.VIEWER_CAPTURE) await page.screenshot({path: resolve(process.env.VIEWER_CAPTURE,"viewer-mobile.png")});
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "Stream settings");
+    await page.setViewportSize({ width: 1280, height: 720 });
+  }
+
+  // The mouse is the normal one until Lock mouse is pressed. Pressing the button again gives it back.
+  {
+    assert.equal(await page.evaluate(() => !!document.pointerLockElement), false);
+    // Nothing but the Lock mouse button locks the mouse: not clicking, focusing, double-clicking or typing in the picture.
+    await page.evaluate(() => {
+      window.lockRequests = 0;
+      for (const proto of [Element.prototype, HTMLCanvasElement.prototype, HTMLElement.prototype]) {
+        const original = proto.requestPointerLock;
+        if (Object.hasOwn(proto, "requestPointerLock")) proto.requestPointerLock = function (...a) { window.lockRequests++; return original.apply(this, a); };
+      }
+    });
+    const canvas = page.locator("canvas");
+    await canvas.click();
+    await canvas.dblclick();
+    await canvas.click({ button: "right" });
+    await canvas.focus();
+    await page.keyboard.press("a");
+    await page.keyboard.press("Escape");
+    assert.equal(await page.evaluate(() => window.lockRequests), 0, "clicking, focusing and typing never request pointer lock");
+    assert.equal(await page.evaluate(() => !!document.pointerLockElement), false);
+    assert.equal(await page.evaluate(() => document.querySelector("[aria-label^='Remote screen']")?.className.includes("cursor-none")), false, "the cursor stays visible");
+    assert.equal(await page.getByRole("button", { name: "Gaming mode" }).count(), 0);
+    const lock = page.getByRole("button", { name: "Lock mouse" });
+    assert.equal(await lock.isDisabled(), false);
+    await lock.click();
+    await page.getByRole("button", { name: "Unlock mouse" }).waitFor();
+    assert.equal(await page.evaluate(() => !!document.pointerLockElement), true);
+    assert.equal(await page.evaluate(() => window.lockRequests), 1, "only the button asked");
+    // A locked mouse cannot click the toolbar. Esc, or the browser, gives it back.
+    await page.evaluate(() => document.exitPointerLock());
+    await page.getByRole("button", { name: "Lock mouse" }).waitFor();
+    assert.equal(await page.evaluate(() => !!document.pointerLockElement), false);
+  }
+
+  // Per-frame cost of receive, decode hand-off, draw and measurement on the main thread.
+  const perFrame = await page.evaluate(() => {
+    for (let i = 0; i < 30; i++) ws.frame();
+    const t = performance.now();
+    for (let i = 0; i < 300; i++) ws.frame();
+    return (performance.now() - t) / 300;
+  });
+  console.log(`Viewer main thread: ${perFrame.toFixed(3)} ms per 125 kB frame, mock decoder included`);
+  assert.ok(perFrame < 4, `per-frame cost ${perFrame} ms`);
+
+  await page.evaluate(() => unmount());
+  await page.waitForTimeout(1200);
+  assert.equal(await sockets(), 9, "nothing reconnects after leaving the page");
+
+  // A lower intro must cap retries even if the connection drops before showing a frame.
+  await page.evaluate(() => mount("full"));
+  await page.waitForFunction(() => sockets.length === 10);
+  await page.evaluate(all => {
+    ws.receive({ access: "user", codec: "h264", permissions: all });
+    ws.drop(4012);
+  }, all);
+  await page.waitForFunction(() => sockets.length === 11);
+  assert.equal(await page.evaluate(() => ws.hello.access), "user");
+  await page.evaluate(() => unmount());
+
+  // WebGL can skip a frame without rejecting draw(). The picture is ready only when afterDraw fires.
+  await page.evaluate(() => {
+    setState({ sessionSettings: { test: { ...settings(), video_enhancement: "on" } } });
+    WebGlRenderer.create = async () => ({
+      setAlgo() {}, setOutputSize() {}, dispose() {},
+      async draw(frame) {
+        frame.close();
+        if (window.drawSucceeds) this.afterDraw?.();
+      },
+    });
+    mount("view");
+  });
+  await page.waitForFunction(() => sockets.length === 12);
+  await page.evaluate(() => ws.start("view"));
+  await page.getByRole("status").getByText("Connecting").waitFor();
+  assert.equal(await page.locator("canvas").count(), 0);
+  await page.evaluate(() => { window.drawSucceeds = true; ws.frame(); });
+  await page.locator("canvas").waitFor();
+  await page.evaluate(() => unmount());
+  await page.evaluate(() => unmount());
+
+  // Stop, then Start on the computer: the stream ends for good (4001, "Engine stopped"), and the page offers a new
+  // stream to the same device at the same access level instead of staying blank.
+  const base = await sockets();
+  await page.evaluate(() => mount("user"));
+  await page.waitForFunction(n => sockets.length === n + 1, base);
+  await page.evaluate(all => ws.start("user", all), all);
+  await page.locator("canvas").waitFor();
+  await page.evaluate(() => ws.drop(4001));
+  await page.getByText("The stream ended").waitFor();
+  await page.getByTestId("stream-ended-reason").getByText(/session ended/).waitFor();
+  assert.equal(await page.locator("canvas").count(), 0);
+  // The computer is stopped: say so, and still offer the button.
+  await page.evaluate(() => setState({ devices: [{ ...getDevice(), status: "offline" }] }));
+  await page.getByText(/isn't sharing right now/).waitFor();
+  // The computer starts again.
+  await page.evaluate(() => setState({ devices: [{ ...getDevice(), status: "online", health: { enabled: true } }] }));
+  await page.getByText(/This computer is ready/).waitFor();
+  assert.equal(await sockets(), base + 1, "nothing reconnects by itself");
+  await page.getByRole("button", { name: "Reconnect" }).click();
+  await page.waitForFunction(n => sockets.length === n + 2, base);
+  assert.equal(await page.evaluate(() => ws.hello.access), "user", "the new stream asks for the same access");
+  await page.getByText("The stream ended").waitFor({ state: "detached" });
+  await page.evaluate(all => ws.start("user", all), all);
+  await page.locator("canvas").waitFor();
+  await page.evaluate(() => unmount());
+  // Recovery, focus and live tuning (stream-focus.ts): a host that adapts live is retuned over the open socket, a tab that
+  // stays away is paused by the server and resumes by itself, and a drop shows a countdown instead of an error.
+  {
+    const front = on => page.evaluate(on => { document.hasFocus = () => on; window.dispatchEvent(new Event(on ? "focus" : "blur")); }, on);
+    const live = { ...all };
+    await page.evaluate(() => setState({ streamStats: {}, sessionSettings: { test: { ...defaults, video_enhancement: "off", stream_bitrate_auto: false, stream_bitrate: 20000, stream_adaptive: true } },
+      devices: [{ ...getDevice(), status: "online", health: { enabled: true, liveTune: true } }] }));
+    const base = await sockets();
+    await page.evaluate(() => mount("user"));
+    await page.waitForFunction(n => sockets.length === n + 1, base);
+    await page.evaluate(all => { ws.receive({ access: "user", codec: "h264", displayId: 0, permissions: all, sessionId: "s9", liveTune: true }); ws.frame(); }, live);
+    await page.locator("canvas").waitFor();
+    assert.equal(await page.evaluate(() => stats().liveTune), true, "the host says it adapts without a reconnect");
+
+    // Telling the server the tab left the front, and that it is back.
+    assert.ok(!(await sent()).includes("focus 0"), "in front by default: nothing to report");
+    await front(false);
+    await page.waitForFunction(() => ws.sent.includes("focus 0"));
+    await page.evaluate(() => ws.receive({ throttled: true }));
+    await page.waitForFunction(() => stats().throttled === true);
+    await page.getByRole("button", { name: "Statistics", exact: true }).click();
+    await page.getByText("Lowered while this tab is in the background").waitFor();
+    await page.getByRole("button", { name: "Close statistics" }).click();
+    await front(true);
+    await page.waitForFunction(() => ws.sent.at(-1) === "focus 1" || ws.sent.includes("focus 1"));
+    await page.evaluate(() => ws.receive({ throttled: false }));
+    await page.waitForFunction(() => stats().throttled === false);
+
+    // Adaptation on a live host: a congested link lowers the stream with a `tune` line, without a new socket.
+    await page.evaluate(() => { Object.assign(timing, { graceMs: 0, window: 2, downAfter: 2, cooldownMs: 0 }); autoPong = 0; });
+    await page.waitForFunction(() => stats().telemetry?.rttBaseMs !== undefined);
+    await page.evaluate(() => { autoPong = 400; });
+    await page.waitForFunction(() => ws.sent.some(x => x.startsWith("tune ")), null, { timeout: 15000 });
+    const line = (await sent()).find(x => x.startsWith("tune ")).split(" ").map(Number);
+    assert.ok(line[1] <= 20000 && line[1] >= 500 && line[3] >= 25 && line[3] <= 100, "a bitrate, fps and scale inside the limits: " + line);
+    assert.equal(await sockets(), base + 1, "no reconnect, no new socket");
+    await page.evaluate(() => { autoPong = 0; Object.assign(timing, { graceMs: 1e9 }); });
+
+    // The server ended the stream because the tab stayed away: paused, and nothing reconnects while it is still away.
+    await front(false);
+    await page.evaluate(() => ws.drop(4013));
+    await page.getByText(/Paused while this tab was in the background/).first().waitFor();
+    assert.equal(await page.evaluate(() => stats().phase), "Paused");
+    await page.waitForTimeout(1500);
+    assert.equal(await sockets(), base + 1, "a paused stream stays down while the tab is away");
+    // Back in front: it reconnects as the same person with the same access, and the picture returns.
+    await front(true);
+    await page.waitForFunction(n => sockets.length === n + 2, base);
+    assert.equal(await page.evaluate(() => ws.hello.access), "user");
+    await page.evaluate(all => ws.start("user", all), live);
+    await page.locator("canvas").waitFor();
+    // The same by the button when the window stays unfocused.
+    await front(false);
+    await page.evaluate(() => ws.drop(4013));
+    await page.getByRole("button", { name: "Resume now" }).click();
+    await page.waitForFunction(n => sockets.length === n + 3, base);
+    await page.evaluate(all => ws.start("user", all), live);
+    await page.locator("canvas").waitFor();
+    await front(true);
+
+    // A dropped link: "Reconnecting…" with its attempt, and coming back online retries at once, not after the wait.
+    await page.evaluate(() => ws.drop(1006));
+    await page.getByText(/Reconnecting… \(attempt 1 of 8\)/).waitFor();
+    await page.evaluate(() => ws.drop(4012));
+    await page.evaluate(() => unmount());
+  }
+
+  await checkColor();
+  assert.deepEqual(errors, []);
+  console.log("Viewer checks passed");
+} finally {
+  await browser.close();
+}
