@@ -9,4 +9,13 @@ Code removed from Remote that may be worth bringing back. This branch holds noth
 | `guest-links/` | Share links for people without an account | `e98a2a7` |
 | `moonlight-web-settings/` | Network, session and touch controller settings of the old engine | `5c26d31` |
 
+## Ideas
+
+Ideas that were never built. Each folder has an `IDEA.md` with the goal, the open questions and the rules that would need to be decided.
+
+| Folder | Idea |
+| --- | --- |
+| `organizations-multiple-owners/` | One server hosts several organizations, each with its own devices, members and one or more Owners |
+| `multi-use-view-only-invites/` | An invite link several people can use, each with their own account and View Only access |
+
 Look at a feature at its commit with `git show <commit>:<path>` on dev. Each `removal.diff` can be applied in reverse with `git apply -R` near that commit.
