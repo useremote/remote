@@ -18,3 +18,7 @@ An invite link that several people can use. Each person makes their own account 
 
 - Does revoking the link also remove accounts made through it? Proposal: no. Removal is a separate action.
 - Can an Owner see which accounts came from which link?
+
+## Removed invitation label
+
+The former single-use invitation form accepted an optional label. [Invitation label](invitation-label.md) records the original code for reference.
